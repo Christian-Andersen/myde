@@ -1319,7 +1319,7 @@ fn apply_visual(ed: &mut Editor, operator: Operator) {
     apply_operator(ed, operator, start, end, linewise);
 }
 
-fn store(ed: &mut Editor, text: String, linewise: bool, clipboard: bool) {
+pub(crate) fn store(ed: &mut Editor, text: String, linewise: bool, clipboard: bool) {
     let name = ed.register.take();
     ed.registers.write(name, text.clone(), linewise);
     if clipboard {

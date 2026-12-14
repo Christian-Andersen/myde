@@ -297,12 +297,45 @@ impl Editor {
             self.ensure_visible();
             return;
         }
-        let mut parts = line.split_whitespace();
-        let Some(command) = parts.next() else {
-            return;
+        let range = match self.ex_range(line) {
+            Ok(value) => value,
+            Err(message) => {
+                self.message_error(message);
+                return;
+            }
         };
-        let arguments: Vec<&str> = parts.collect();
+        let (command, tail) = split_command(range.rest);
+        if command.is_empty() {
+            return;
+        }
+        // `:g` defaults to the whole file; every other range command defaults
+        // to the current line.
+        let (first, last) = match command {
+            "g" | "global" | "g!" if !range.explicit => {
+                let last = self
+                    .buffer()
+                    .map_or(0, Buffer::line_count)
+                    .saturating_sub(1);
+                (0, last)
+            }
+            _ => (range.first, range.last),
+        };
+        let arguments: Vec<&str> = tail.split_whitespace().collect();
         match command {
+            "s" | "substitute" => self.substitute(first, last, tail),
+            "g" | "global" => self.global(first, last, tail, false),
+            "g!" => self.global(first, last, tail, true),
+            "d" | "delete" => self.delete_lines(first, last),
+            "y" | "yank" => self.yank_lines(first, last),
+            "mark" | "ma" => match arguments.first().and_then(|arg| arg.chars().next()) {
+                Some(name) if name.is_ascii_alphabetic() => {
+                    if let Some(buffer) = self.buffer() {
+                        let mark = buffer.cursor;
+                        self.marks.insert(name, mark);
+                    }
+                }
+                _ => self.message_error("usage: :mark <name>"),
+            },
             "w" | "write" => match arguments.first() {
                 Some(path) => {
                     self.save_active_to(Path::new(path));
@@ -348,6 +381,236 @@ impl Editor {
                 self.message_error(message);
             }
         }
+    }
+
+    /// Resolves the leading range of an ex line, if there is one.
+    fn ex_range<'a>(&self, line: &'a str) -> Result<ExRange<'a>, String> {
+        let text = line.trim_start();
+        let Some(first_char) = text.chars().next() else {
+            return Ok(self.ex_current(line, false));
+        };
+        if !matches!(first_char, '0'..='9' | '%' | '.' | '$' | '\'') {
+            return Ok(self.ex_current(line, false));
+        }
+        let count = self.buffer().map_or(1, Buffer::line_count);
+        let last = count.saturating_sub(1);
+        let current = self
+            .buffer()
+            .map_or(0, |buffer| buffer.line_of(buffer.cursor));
+        let whole_file = first_char == '%';
+        let (first, mut rest) = if whole_file {
+            (0, text.get(1..).unwrap_or_default())
+        } else {
+            self.ex_range_end(text, current, last)?
+        };
+        let mut second = first;
+        if rest.starts_with(',') {
+            rest = rest.get(1..).unwrap_or_default();
+            let (value, remainder) = self.ex_range_end(rest, current, last)?;
+            second = value;
+            rest = remainder;
+        }
+        if whole_file {
+            second = last;
+        }
+        let first = first.min(last);
+        let second = second.min(last);
+        Ok(ExRange {
+            first: first.min(second),
+            last: first.max(second),
+            rest,
+            explicit: true,
+        })
+    }
+
+    fn ex_current<'a>(&self, line: &'a str, explicit: bool) -> ExRange<'a> {
+        let current = self
+            .buffer()
+            .map_or(0, |buffer| buffer.line_of(buffer.cursor));
+        ExRange {
+            first: current,
+            last: current,
+            rest: line,
+            explicit,
+        }
+    }
+
+    /// Parses one range endpoint, returning its line and the remaining text.
+    fn ex_range_end<'a>(
+        &self,
+        text: &'a str,
+        current: usize,
+        last: usize,
+    ) -> Result<(usize, &'a str), String> {
+        let mut chars = text.chars();
+        let Some(first) = chars.next() else {
+            return Err("E471: argument required".to_owned());
+        };
+        let rest = text.get(first.len_utf8()..).unwrap_or_default();
+        match first {
+            '.' => Ok((current, rest)),
+            '$' => Ok((last, rest)),
+            '\'' => {
+                let Some(name) = chars.next() else {
+                    return Err("E471: argument required".to_owned());
+                };
+                let index = self
+                    .marks
+                    .get(&name)
+                    .copied()
+                    .ok_or_else(|| format!("E20: mark not set: {name}"))?;
+                let line = self.buffer().map_or(0, |buffer| buffer.line_of(index));
+                Ok((line, rest.get(name.len_utf8()..).unwrap_or_default()))
+            }
+            '0'..='9' => {
+                let mut value = 0_usize;
+                let mut used = 0_usize;
+                for (offset, c) in text.char_indices() {
+                    let Some(digit) = c.to_digit(10) else {
+                        break;
+                    };
+                    value = value
+                        .saturating_mul(10)
+                        .saturating_add(usize::try_from(digit).unwrap_or(usize::MAX));
+                    used = offset + c.len_utf8();
+                }
+                Ok((
+                    value.saturating_sub(1),
+                    text.get(used..).unwrap_or_default(),
+                ))
+            }
+            _ => Err(format!("E488: trailing characters: {text}")),
+        }
+    }
+
+    /// `:[range]s/pattern/replacement/[flags]`
+    fn substitute(&mut self, first: usize, last: usize, tail: &str) {
+        let Some((pattern, replacement, flags)) = parse_substitute(tail) else {
+            self.message_error("usage: :[range]s/pattern/replacement/[g|i]");
+            return;
+        };
+        let mut count = 0_usize;
+        let mut lines = 0_usize;
+        if let Some(buffer) = self.buffer_mut() {
+            let last = last.min(buffer.line_count().saturating_sub(1));
+            buffer.begin_group();
+            for line in first..=last {
+                let text = buffer.line_text(line);
+                let Some((replaced, hits)) = substitute_text(&text, &pattern, &replacement, flags)
+                else {
+                    continue;
+                };
+                if hits == 0 {
+                    continue;
+                }
+                count += hits;
+                lines += 1;
+                let start = buffer.line_start(line);
+                let end = buffer.line_end(line);
+                buffer.replace(start, end, &replaced);
+            }
+            buffer.end_group();
+            let line = first.min(buffer.line_count().saturating_sub(1));
+            buffer.cursor = buffer.line_start(line);
+        }
+        if count == 0 {
+            self.message_error("E486: pattern not found");
+            return;
+        }
+        let plural = if lines == 1 { "" } else { "s" };
+        self.message_info(format!(
+            "{count} substitution{plural} on {lines} line{plural}"
+        ));
+    }
+
+    /// `:[range]g[/pattern]/command`, with `:g!` inverting the match.
+    fn global(&mut self, first: usize, last: usize, tail: &str, invert: bool) {
+        let Some((pattern, command)) = parse_global(tail) else {
+            self.message_error("usage: :[range]g/pattern/[d|s/pat/rep/[flags]]");
+            return;
+        };
+        let hits: Vec<usize> = {
+            let Some(buffer) = self.buffer() else {
+                return;
+            };
+            let last = last.min(buffer.line_count().saturating_sub(1));
+            (first..=last)
+                .filter(|line| {
+                    let text = buffer.line_text(*line);
+                    let matched =
+                        !pattern.is_empty() && find_literal(&text, &pattern, false).is_some();
+                    matched != invert
+                })
+                .collect()
+        };
+        let mut done = 0_usize;
+        for line in hits.iter().rev() {
+            match &command {
+                GlobalCommand::Delete => self.delete_lines(*line, *line),
+                GlobalCommand::Print => {
+                    if let Some(buffer) = self.buffer() {
+                        let text = buffer.line_text(*line);
+                        self.message_info(text);
+                    }
+                }
+                GlobalCommand::Substitute(tail) => self.substitute(*line, *line, tail),
+                GlobalCommand::Nothing => {}
+            }
+            done += 1;
+        }
+        if done == 0 {
+            self.message_error("E486: pattern not found");
+        }
+    }
+
+    /// `:[range]d`
+    fn delete_lines(&mut self, first: usize, last: usize) {
+        let Some(buffer) = self.buffer_mut() else {
+            return;
+        };
+        let last = last.min(buffer.line_count().saturating_sub(1));
+        if first > last {
+            return;
+        }
+        let start = buffer.line_start(first);
+        let mut end = buffer.line_end(last);
+        if end < buffer.len_chars() && buffer.char_at(end) == Some('\n') {
+            end += 1;
+        }
+        buffer.begin_group();
+        buffer.delete(start, end);
+        buffer.end_group();
+        let line = first.min(buffer.line_count().saturating_sub(1));
+        buffer.cursor = buffer.line_start(line);
+        self.reset_vim_state();
+    }
+
+    /// `:[range]y`
+    fn yank_lines(&mut self, first: usize, last: usize) {
+        let text = {
+            let Some(buffer) = self.buffer() else {
+                return;
+            };
+            let last = last.min(buffer.line_count().saturating_sub(1));
+            if first > last {
+                return;
+            }
+            let start = buffer.line_start(first);
+            let mut end = buffer.line_end(last);
+            if end < buffer.len_chars() && buffer.char_at(end) == Some('\n') {
+                end += 1;
+            }
+            buffer.slice_text(start, end)
+        };
+        vim::store(self, text, true, true);
+    }
+
+    fn reset_vim_state(&mut self) {
+        self.mode = Mode::Normal;
+        self.visual_anchor = None;
+        self.count = None;
+        self.pending = None;
+        self.ensure_visible();
     }
 
     fn apply_set(&mut self, arguments: &[&str]) {
@@ -794,6 +1057,204 @@ impl Editor {
     }
 }
 
+/// A parsed ex line range plus the text after it.
+struct ExRange<'a> {
+    first: usize,
+    last: usize,
+    rest: &'a str,
+    /// False when the line carried no range of its own.
+    explicit: bool,
+}
+
+/// Splits an ex line into its command word and the text that follows it. The
+/// command is the leading run of letters; only `:q!` and `:g!` keep a bang,
+/// because `!` is a valid substitute delimiter for every other command.
+fn split_command(text: &str) -> (&str, &str) {
+    let trimmed = text.trim_start();
+    let end = trimmed
+        .char_indices()
+        .take_while(|(_, c)| c.is_alphabetic())
+        .map(|(index, c)| index + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    let (head, tail) = trimmed.split_at(end);
+    if matches!(head, "q" | "g") && tail.starts_with('!') {
+        trimmed.split_at(end + 1)
+    } else {
+        (head, tail)
+    }
+}
+
+/// Flags accepted after a substitute replacement.
+#[derive(Clone, Copy, Debug, Default)]
+struct SubstituteFlags {
+    global: bool,
+    ignore_case: bool,
+}
+
+/// What `:g` runs on each matching line.
+enum GlobalCommand {
+    Delete,
+    Print,
+    Substitute(String),
+    Nothing,
+}
+
+/// Strips a one-character delimiter from the front of `text`.
+fn strip_delimiter(text: &str, delimiter: char) -> Option<&str> {
+    if delimiter.is_alphanumeric() {
+        return None;
+    }
+    text.get(delimiter.len_utf8()..)
+}
+
+/// Parses `pattern/replacement/flags`, honouring `\`-escaped delimiters.
+fn parse_substitute(tail: &str) -> Option<(String, String, SubstituteFlags)> {
+    let text = tail.trim_start();
+    let delimiter = text.chars().next()?;
+    // Vim treats `|` as a command separator for `:s` (unlike `:g`), so it can
+    // never be a substitute delimiter: `:s|a|b|` does not substitute.
+    if delimiter == '|' {
+        return None;
+    }
+    let body = strip_delimiter(text, delimiter)?;
+    let (pattern, after) = split_at_unescaped(body, delimiter)?;
+    let (replacement, after) = split_at_unescaped(after, delimiter)?;
+    let mut flags = SubstituteFlags::default();
+    for flag in after.chars() {
+        match flag {
+            'g' => flags.global = true,
+            'i' => flags.ignore_case = true,
+            _ => return None,
+        }
+    }
+    Some((pattern.to_owned(), replacement.to_owned(), flags))
+}
+
+/// Parses `/pattern/command` for `:g`.
+fn parse_global(tail: &str) -> Option<(String, GlobalCommand)> {
+    let text = tail.trim_start();
+    let delimiter = text.chars().next()?;
+    let body = strip_delimiter(text, delimiter)?;
+    let (pattern, rest) = split_at_unescaped(body, delimiter)?;
+    let command = rest.strip_prefix('s').map_or_else(
+        || {
+            if rest.starts_with('d') {
+                GlobalCommand::Delete
+            } else if rest.starts_with('p') {
+                GlobalCommand::Print
+            } else {
+                GlobalCommand::Nothing
+            }
+        },
+        |substitute| GlobalCommand::Substitute(substitute.to_owned()),
+    );
+    Some((pattern.to_owned(), command))
+}
+
+/// Splits at the first unescaped `delimiter`, returning the part before it and
+/// the part after it.
+fn split_at_unescaped(text: &str, delimiter: char) -> Option<(&str, &str)> {
+    let mut escaped = false;
+    for (index, c) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == delimiter {
+            let head = text.get(..index)?;
+            let tail = text.get(index + c.len_utf8()..)?;
+            return Some((head, tail));
+        }
+        if c == '\\' {
+            escaped = true;
+        }
+    }
+    None
+}
+
+/// Finds `pattern` in `text`, returning the byte offset of the match.
+fn find_literal(text: &str, pattern: &str, ignore_case: bool) -> Option<usize> {
+    if pattern.is_empty() {
+        return None;
+    }
+    let pattern: Vec<char> = pattern.chars().collect();
+    for offset in text.char_indices().map(|(index, _)| index) {
+        let mut rest = text.get(offset..)?;
+        let mut matched = true;
+        for expected in &pattern {
+            let Some(actual) = rest.chars().next() else {
+                matched = false;
+                break;
+            };
+            let same = if ignore_case {
+                actual.eq_ignore_ascii_case(expected)
+            } else {
+                actual == *expected
+            };
+            if !same {
+                matched = false;
+                break;
+            }
+            rest = rest.get(actual.len_utf8()..)?;
+        }
+        if matched {
+            return Some(offset);
+        }
+    }
+    None
+}
+
+/// Expands `&` to the whole match and `\x` to `x`.
+fn expand_replacement(replacement: &str, matched: &str) -> String {
+    let mut out = String::with_capacity(replacement.len());
+    let mut chars = replacement.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '&' => out.push_str(matched),
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            },
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Replaces matches in one line, returning the new text and the hit count.
+fn substitute_text(
+    text: &str,
+    pattern: &str,
+    replacement: &str,
+    flags: SubstituteFlags,
+) -> Option<(String, usize)> {
+    if pattern.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut count = 0_usize;
+    loop {
+        let Some(offset) = find_literal(rest, pattern, flags.ignore_case) else {
+            out.push_str(rest);
+            break;
+        };
+        let end = offset + pattern.len();
+        let matched = rest.get(offset..end)?;
+        out.push_str(rest.get(..offset)?);
+        out.push_str(&expand_replacement(replacement, matched));
+        count += 1;
+        rest = rest.get(end..)?;
+        if !flags.global {
+            out.push_str(rest);
+            break;
+        }
+    }
+    Some((out, count))
+}
+
 fn search_chars(
     haystack: &[char],
     needle: &[char],
@@ -922,6 +1383,116 @@ mod tests {
         editor
             .buffer()
             .map_or_default(|buffer| buffer.slice_text(0, buffer.len_chars()))
+    }
+
+    fn ex(editor: &mut Editor, command: &str) {
+        press(editor, KeyPress::new(Key::Char(':'), Mods::NONE));
+        for c in command.chars() {
+            press(editor, KeyPress::new(Key::Char(c), Mods::NONE));
+        }
+        press(editor, KeyPress::new(Key::Enter, Mods::NONE));
+    }
+
+    #[test]
+    fn substitute_replaces_the_first_match() {
+        let mut editor = editor_with("foo baz foo\n");
+        ex(&mut editor, "s/foo/bar/");
+        assert_eq!(text_of(&editor), "bar baz foo\n");
+    }
+
+    #[test]
+    fn substitute_with_percent_and_global_flag() {
+        let mut editor = editor_with("foo baz foo\n");
+        ex(&mut editor, "%s/foo/bar/g");
+        assert_eq!(text_of(&editor), "bar baz bar\n");
+    }
+
+    #[test]
+    fn substitute_accepts_an_alternate_delimiter() {
+        let mut editor = editor_with("a/b/c\n");
+        ex(&mut editor, "s!/!-!g");
+        assert_eq!(text_of(&editor), "a-b-c\n");
+    }
+
+    #[test]
+    fn substitute_rejects_a_bar_delimiter() {
+        let mut editor = editor_with("a/b/c\n");
+        ex(&mut editor, "s|/|-|g");
+        assert_eq!(text_of(&editor), "a/b/c\n");
+    }
+
+    #[test]
+    fn substitute_reports_a_missing_pattern() {
+        let mut editor = editor_with("abc\n");
+        ex(&mut editor, "s/zz/y/");
+        assert_eq!(text_of(&editor), "abc\n");
+        assert!(editor.message.as_ref().is_some_and(|(_text, error)| *error));
+    }
+
+    #[test]
+    fn substitute_ampersand_expands_to_the_match() {
+        let mut editor = editor_with("ab\n");
+        ex(&mut editor, "s/a/[&]/");
+        assert_eq!(text_of(&editor), "[a]b\n");
+    }
+
+    #[test]
+    fn substitute_can_target_one_line() {
+        let mut editor = editor_with("aa\nbb\naa\n");
+        ex(&mut editor, "3s/a/b/");
+        assert_eq!(text_of(&editor), "aa\nbb\nba\n");
+    }
+
+    #[test]
+    fn delete_removes_the_current_line() {
+        let mut editor = editor_with("a\nb\nc\n");
+        ex(&mut editor, "d");
+        assert_eq!(text_of(&editor), "b\nc\n");
+    }
+
+    #[test]
+    fn delete_accepts_a_range() {
+        let mut editor = editor_with("a\nb\nc\n");
+        ex(&mut editor, "1,2d");
+        assert_eq!(text_of(&editor), "c\n");
+    }
+
+    #[test]
+    fn delete_all_empties_the_buffer() {
+        let mut editor = editor_with("a\nb\n");
+        ex(&mut editor, "%d");
+        assert_eq!(text_of(&editor), "");
+    }
+
+    #[test]
+    fn global_deletes_matching_lines() {
+        let mut editor = editor_with("keep\nskip\nkeep\n");
+        ex(&mut editor, "g/skip/d");
+        assert_eq!(text_of(&editor), "keep\nkeep\n");
+    }
+
+    #[test]
+    fn global_inverted_deletes_the_rest() {
+        let mut editor = editor_with("keep\nskip\nkeep\n");
+        ex(&mut editor, "g!/keep/d");
+        assert_eq!(text_of(&editor), "keep\nkeep\n");
+    }
+
+    #[test]
+    fn mark_command_sets_a_named_mark() {
+        let mut editor = editor_with("a\nb\nc\n");
+        ex(&mut editor, "mark a");
+        ex(&mut editor, "2");
+        ex(&mut editor, "'ad");
+        assert_eq!(text_of(&editor), "b\nc\n");
+    }
+
+    #[test]
+    fn yank_copies_lines_to_the_register() {
+        let mut editor = editor_with("a\nb\nc\n");
+        ex(&mut editor, "1,2y");
+        let yanked = editor.registers.unnamed.text.clone();
+        assert_eq!(yanked, "a\nb\n");
     }
 
     #[test]
