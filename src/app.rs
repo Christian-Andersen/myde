@@ -9,7 +9,7 @@ use crate::prompt::{Kind, Prompt};
 use crate::render;
 use crate::screen::{Rect, Screen, Size};
 use crate::view::{Leaf, Node, Split};
-use crate::vim::{self, Mode, PendingMark, Recording, Registers};
+use crate::vim::{self, Mode, Pending, Recording, Registers};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -49,13 +49,8 @@ pub(crate) struct Editor {
     pub(crate) mode: Mode,
     pub(crate) count: Option<u32>,
     pub(crate) register: Option<char>,
-    pub(crate) pending_register: Option<char>,
-    pub(crate) pending_g: bool,
-    pub(crate) pending_window: bool,
-    /// Set while `>`/`<` waits for its motion (`true` shifts right).
-    pub(crate) pending_shift: Option<bool>,
-    /// `m`, `'`, or the grave accent waiting for its next key.
-    pub(crate) pending_mark: Option<PendingMark>,
+    /// A key sequence waiting for its next key.
+    pub(crate) pending: Option<Pending>,
     pub(crate) textobj_inner: Option<bool>,
     pub(crate) visual_anchor: Option<usize>,
     /// Keys of the command in progress, for `.`.
@@ -64,6 +59,11 @@ pub(crate) struct Editor {
     pub(crate) last_change: Option<Vec<KeyPress>>,
     /// True while replaying `last_change`, so the replay is not recorded.
     pub(crate) replaying: bool,
+    /// Register name while `q{register}` records.
+    pub(crate) macro_recording: Option<char>,
+    pub(crate) macro_keys: Vec<KeyPress>,
+    pub(crate) macros: BTreeMap<char, Vec<KeyPress>>,
+    pub(crate) last_macro: Option<char>,
     pub(crate) marks: BTreeMap<char, usize>,
     /// Where the last mark jump started, the target of the bare quote and
     /// bare grave-accent marks.
@@ -109,16 +109,16 @@ impl Editor {
             mode: Mode::Normal,
             count: None,
             register: None,
-            pending_register: None,
-            pending_g: false,
-            pending_window: false,
-            pending_shift: None,
-            pending_mark: None,
+            pending: None,
             textobj_inner: None,
             visual_anchor: None,
             recording: None,
             last_change: None,
             replaying: false,
+            macro_recording: None,
+            macro_keys: Vec::new(),
+            macros: BTreeMap::new(),
+            last_macro: None,
             marks: BTreeMap::new(),
             mark_prev: None,
             registers: Registers::default(),
@@ -979,6 +979,53 @@ mod tests {
         let mut editor = editor_with("abcd\n");
         type_keys(&mut editor, "xll.");
         assert_eq!(text_of(&editor), "bc\n");
+    }
+
+    #[test]
+    fn macro_records_and_replays() {
+        let mut editor = editor_with("abcd\n");
+        type_keys(&mut editor, "qxq@q@q@@");
+        assert_eq!(text_of(&editor), "\n");
+    }
+
+    #[test]
+    fn macro_with_count_plays_repeatedly() {
+        let mut editor = editor_with("abcd\n");
+        type_keys(&mut editor, "qxq3@q");
+        assert_eq!(text_of(&editor), "\n");
+    }
+
+    #[test]
+    fn macro_survives_insert_mode() {
+        let mut editor = editor_with("ab\n");
+        type_keys(&mut editor, "qqA!\x1bq@q");
+        assert_eq!(text_of(&editor), "ab!\n");
+    }
+
+    #[test]
+    fn macro_uses_a_named_register() {
+        let mut editor = editor_with("abcd\n");
+        type_keys(&mut editor, "\"aqxq@a");
+        assert_eq!(text_of(&editor), "cd\n");
+    }
+
+    #[test]
+    fn missing_macro_reports() {
+        let mut editor = editor_with("abc\n");
+        type_keys(&mut editor, "@z");
+        assert_eq!(text_of(&editor), "abc\n");
+        assert!(editor.message.as_ref().is_some_and(|(_text, error)| *error));
+    }
+
+    #[test]
+    fn join_counts_lines() {
+        let mut editor = editor_with("a\nb\nc\nd\n");
+        type_keys(&mut editor, "J");
+        assert_eq!(text_of(&editor), "a b\nc\nd\n");
+
+        let mut editor = editor_with("a\nb\nc\nd\n");
+        type_keys(&mut editor, "3J");
+        assert_eq!(text_of(&editor), "a b c\nd\n");
     }
 
     #[test]

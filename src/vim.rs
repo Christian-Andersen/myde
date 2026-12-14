@@ -103,6 +103,23 @@ impl Recording {
     }
 }
 
+/// A key sequence waiting for its next key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pending {
+    /// `"` waits for a register name.
+    Register,
+    /// `g` waits for its second key.
+    G,
+    /// `Ctrl-W` waits for its second key.
+    Window,
+    /// `>` or `<` waits for a motion or their own repeat.
+    Shift(bool),
+    /// `m`, `'`, or the grave accent.
+    Mark(PendingMark),
+    /// `@` waits for a macro register.
+    Macro,
+}
+
 /// What `m`, `'`, and the grave accent are waiting for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingMark {
@@ -151,6 +168,15 @@ pub(crate) fn handle(ed: &mut Editor, key: KeyPress) {
         dispatch(ed, key);
         return;
     }
+    if let Some(name) = ed.macro_recording {
+        if key.key == Key::Char('q') && ed.mode == Mode::Normal {
+            ed.macro_recording = None;
+            ed.macros.insert(name, std::mem::take(&mut ed.macro_keys));
+            ed.message_info(format!("recorded @{name}"));
+            return;
+        }
+        ed.macro_keys.push(key);
+    }
     if key.key == Key::Char('.') && ed.mode == Mode::Normal {
         repeat_last(ed);
         return;
@@ -188,11 +214,7 @@ fn dispatch(ed: &mut Editor, key: KeyPress) {
 fn command_finished(ed: &Editor) -> bool {
     ed.mode == Mode::Normal
         && ed.count.is_none()
-        && ed.pending_register.is_none()
-        && ed.pending_mark.is_none()
-        && !ed.pending_g
-        && !ed.pending_window
-        && ed.pending_shift.is_none()
+        && ed.pending.is_none()
         && ed.textobj_inner.is_none()
 }
 
@@ -219,15 +241,27 @@ fn repeat_last(ed: &mut Editor) {
     ed.replaying = false;
 }
 
+/// Plays a macro back, `count` times.
+fn play_macro(ed: &mut Editor, name: char, count: usize) {
+    let Some(keys) = ed.macros.get(&name).cloned() else {
+        ed.message_error(format!("E850: invalid register name: {name}"));
+        return;
+    };
+    ed.last_macro = Some(name);
+    for _ in 0..count.max(1) {
+        ed.replaying = true;
+        for key in &keys {
+            dispatch(ed, *key);
+        }
+        ed.replaying = false;
+    }
+}
+
 const fn reset_pending(ed: &mut Editor) {
     ed.mode = Mode::Normal;
     ed.count = None;
     ed.register = None;
-    ed.pending_register = None;
-    ed.pending_mark = None;
-    ed.pending_g = false;
-    ed.pending_window = false;
-    ed.pending_shift = None;
+    ed.pending = None;
     ed.textobj_inner = None;
     ed.visual_anchor = None;
 }
@@ -240,15 +274,15 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
     if accumulate_count(ed, key) {
         return;
     }
-    if ed.pending_register.is_some() {
+    if ed.pending == Some(Pending::Register) {
         if let Key::Char(c) = key.key {
             ed.register = Some(c);
         }
-        ed.pending_register = None;
+        ed.pending = None;
         return;
     }
-    if let Some(pending) = ed.pending_mark {
-        ed.pending_mark = None;
+    if let Some(Pending::Mark(pending)) = ed.pending {
+        ed.pending = None;
         match pending {
             PendingMark::Set => {
                 if let Key::Char(c) = key.key
@@ -293,8 +327,38 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
         }
         return;
     }
-    if ed.pending_g {
-        ed.pending_g = false;
+    if ed.pending == Some(Pending::Macro) {
+        ed.pending = None;
+        let count = take_count(ed);
+        match key.key {
+            Key::Char('@') => {
+                if let Some(name) = ed.last_macro {
+                    play_macro(ed, name, count);
+                }
+            }
+            Key::Char(c) if c.is_ascii_alphabetic() => play_macro(ed, c, count),
+            Key::Char(_)
+            | Key::Enter
+            | Key::Esc
+            | Key::Tab
+            | Key::Backspace
+            | Key::Delete
+            | Key::Insert
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Up
+            | Key::Down
+            | Key::Left
+            | Key::Right
+            | Key::F(_)
+            | Key::Null => {}
+        }
+        return;
+    }
+    if ed.pending == Some(Pending::G) {
+        ed.pending = None;
         if key.key == Key::Char('g') {
             let line = ed.count.map_or(0, |n| {
                 usize::try_from(n.saturating_sub(1)).unwrap_or(usize::MAX)
@@ -304,25 +368,25 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
         }
         return;
     }
-    if ed.pending_window {
-        ed.pending_window = false;
+    if ed.pending == Some(Pending::Window) {
+        ed.pending = None;
         handle_window_key(ed, key);
         return;
     }
     if key.key == Key::Char('\'') {
-        ed.pending_mark = Some(PendingMark::Quote);
+        ed.pending = Some(Pending::Mark(PendingMark::Quote));
         return;
     }
     if key.key == Key::Char('`') {
-        ed.pending_mark = Some(PendingMark::Grave);
+        ed.pending = Some(Pending::Mark(PendingMark::Grave));
         return;
     }
     if key.key == Key::Char('m') {
-        ed.pending_mark = Some(PendingMark::Set);
+        ed.pending = Some(Pending::Mark(PendingMark::Set));
         return;
     }
-    if let Some(right) = ed.pending_shift {
-        ed.pending_shift = None;
+    if let Some(Pending::Shift(right)) = ed.pending {
+        ed.pending = None;
         let count = take_count(ed);
         if key.key == Key::Char(if right { '>' } else { '<' }) {
             shift_lines(ed, right, count);
@@ -334,7 +398,7 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
         return;
     }
     if key.mods.contains(Mods::CTRL) && key.key == Key::Char('w') {
-        ed.pending_window = true;
+        ed.pending = Some(Pending::Window);
         return;
     }
     if key.mods.contains(Mods::ALT) && key.key == Key::Char('x') {
@@ -371,7 +435,7 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
             goto_line(ed, line.min(last));
         }
         Key::Char('g') => {
-            ed.pending_g = true;
+            ed.pending = Some(Pending::G);
             ed.count = Some(u32::try_from(count).unwrap_or(u32::MAX));
         }
         Key::Enter => {
@@ -432,18 +496,28 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
         }
         Key::Char('v') => enter_visual(ed, Mode::VisualChar),
         Key::Char('V') => enter_visual(ed, Mode::VisualLine),
-        Key::Char('"') => ed.pending_register = Some('\0'),
+        Key::Char('"') => ed.pending = Some(Pending::Register),
+        Key::Char('q') => {
+            let name = ed.register.take().unwrap_or('q');
+            ed.macro_recording = Some(name);
+            ed.macro_keys = Vec::new();
+            ed.message_info(format!("recording @{name}"));
+        }
+        Key::Char('@') => {
+            ed.pending = Some(Pending::Macro);
+            ed.count = (count > 1).then(|| u32::try_from(count).unwrap_or(u32::MAX));
+        }
         Key::Char(':') => ed.start_prompt(Kind::Ex),
         Key::Char('/') => ed.start_prompt(Kind::Search),
         Key::Char('n') => ed.search_next(true),
         Key::Char('N') => ed.search_next(false),
         Key::Char('J') => join_lines(ed, count),
         Key::Char('>') => {
-            ed.pending_shift = Some(true);
+            ed.pending = Some(Pending::Shift(true));
             ed.count = (count > 1).then(|| u32::try_from(count).unwrap_or(u32::MAX));
         }
         Key::Char('<') => {
-            ed.pending_shift = Some(false);
+            ed.pending = Some(Pending::Shift(false));
             ed.count = (count > 1).then(|| u32::try_from(count).unwrap_or(u32::MAX));
         }
         Key::Char(_) | Key::Tab | Key::Backspace | Key::Insert | Key::F(_) | Key::Null => {}
@@ -568,15 +642,15 @@ fn handle_operator(ed: &mut Editor, operator: Operator, key: KeyPress) {
     if accumulate_count(ed, key) {
         return;
     }
-    if ed.pending_register.is_some() {
+    if ed.pending == Some(Pending::Register) {
         if let Key::Char(c) = key.key {
             ed.register = Some(c);
         }
-        ed.pending_register = None;
+        ed.pending = None;
         return;
     }
-    if ed.pending_g {
-        ed.pending_g = false;
+    if ed.pending == Some(Pending::G) {
+        ed.pending = None;
         if key.key == Key::Char('g') {
             let count = take_count(ed);
             apply_motion_operator(ed, operator, Motion::Goto(0), count);
@@ -605,7 +679,7 @@ fn handle_operator(ed: &mut Editor, operator: Operator, key: KeyPress) {
         return;
     }
     if key.key == Key::Char('"') {
-        ed.pending_register = Some('\0');
+        ed.pending = Some(Pending::Register);
         ed.count = Some(u32::try_from(count).unwrap_or(u32::MAX));
         ed.mode = Mode::Operator(operator);
         return;
@@ -622,7 +696,7 @@ fn handle_operator(ed: &mut Editor, operator: Operator, key: KeyPress) {
             ed.mode = Mode::Operator(operator);
         }
         Key::Char('g') => {
-            ed.pending_g = true;
+            ed.pending = Some(Pending::G);
             ed.count = Some(u32::try_from(count).unwrap_or(u32::MAX));
         }
         Key::Char('d') if operator == Operator::Delete => {
@@ -721,9 +795,7 @@ const fn cancel_operator(ed: &mut Editor) {
     ed.mode = Mode::Normal;
     ed.count = None;
     ed.textobj_inner = None;
-    ed.pending_register = None;
-    ed.pending_shift = None;
-    ed.pending_mark = None;
+    ed.pending = None;
 }
 
 /// Jumps to a mark. The grave-accent form lands exactly; the quote form lands
@@ -1474,8 +1546,10 @@ fn join_lines(ed: &mut Editor, count: usize) {
     if line + 1 >= buffer.line_count() {
         return;
     }
+    // `N J` folds N lines together, and a bare `J` behaves as two.
+    let joins = count.max(2).saturating_sub(1);
     buffer.begin_group();
-    for _ in 0..count.max(1) {
+    for _ in 0..joins {
         let line = buffer.line_of(buffer.cursor);
         if line + 1 >= buffer.line_count() {
             break;
