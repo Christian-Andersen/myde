@@ -7,6 +7,7 @@ use crate::app::Editor;
 use crate::buffer::Buffer;
 use crate::command::Command;
 use crate::key::{Key, KeyPress, Mods};
+use crate::layout;
 use crate::prompt::Kind;
 use std::collections::BTreeMap;
 use unicode_segmentation::UnicodeSegmentation;
@@ -359,12 +360,31 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
     }
     if ed.pending == Some(Pending::G) {
         ed.pending = None;
-        if key.key == Key::Char('g') {
-            let line = ed.count.map_or(0, |n| {
-                usize::try_from(n.saturating_sub(1)).unwrap_or(usize::MAX)
-            });
-            ed.count = None;
-            goto_line(ed, line);
+        let count = take_count(ed);
+        match key.key {
+            Key::Char('g') => {
+                let line = count.saturating_sub(1);
+                goto_line(ed, line);
+            }
+            Key::Char('j') => move_screen(ed, true, count),
+            Key::Char('k') => move_screen(ed, false, count),
+            Key::Char(_)
+            | Key::Enter
+            | Key::Esc
+            | Key::Tab
+            | Key::Backspace
+            | Key::Delete
+            | Key::Insert
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Up
+            | Key::Down
+            | Key::Left
+            | Key::Right
+            | Key::F(_)
+            | Key::Null => {}
         }
         return;
     }
@@ -1072,6 +1092,40 @@ fn vertical(ed: &mut Editor, down: bool, count: usize) {
     if let Some(leaf) = ed.leaf_mut() {
         leaf.desired = Some(desired);
     }
+}
+
+/// Moves by visual (wrapped) rows, keeping the screen column where it fits.
+fn move_screen(ed: &mut Editor, down: bool, count: usize) {
+    let (width, wrap) = ed.text_geometry();
+    let target = {
+        let Some(buffer) = ed.buffer() else {
+            return;
+        };
+        let line = buffer.line_of(buffer.cursor);
+        let rows = layout::line_rows(buffer, line, width, wrap);
+        let Some(last) = rows.len().checked_sub(1) else {
+            return;
+        };
+        let (seg, column) = layout::row_of(buffer, line, buffer.cursor, width, wrap);
+        let seg = if down {
+            seg.saturating_add(count)
+        } else {
+            seg.saturating_sub(count)
+        }
+        .min(last);
+        let Some(row) = rows.get(seg) else {
+            return;
+        };
+        let text = buffer.line_text(line);
+        let tabstop = buffer.tabstop.max(1);
+        let offset = layout::offset_at_column(&text, column, tabstop);
+        let width = row.end.saturating_sub(row.start).saturating_sub(1);
+        row.start.saturating_add(offset.min(width))
+    };
+    if let Some(buffer) = ed.buffer_mut() {
+        buffer.cursor = target;
+    }
+    clear_desired(ed);
 }
 
 fn goto_line(ed: &mut Editor, line: usize) {

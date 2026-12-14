@@ -749,6 +749,20 @@ impl Editor {
             .max(1)
     }
 
+    pub(crate) fn text_geometry(&self) -> (u16, bool) {
+        let fallback = (self.size.width.max(1), self.config.options.wrap);
+        let Some(leaf) = self.leaf() else {
+            return fallback;
+        };
+        let Some(rect) = self.pane_rect(leaf.id) else {
+            return fallback;
+        };
+        let Some(buffer) = self.buffers.get(leaf.buffer) else {
+            return fallback;
+        };
+        (self.text_width(rect, buffer), self.config.options.wrap)
+    }
+
     pub(crate) fn ensure_visible(&mut self) {
         let Some(leaf) = self.leaf() else {
             return;
@@ -1026,6 +1040,36 @@ mod tests {
         let mut editor = editor_with("a\nb\nc\nd\n");
         type_keys(&mut editor, "3J");
         assert_eq!(text_of(&editor), "a b c\nd\n");
+    }
+
+    #[test]
+    fn gj_moves_by_visual_rows() {
+        let mut editor = editor_with(&"a".repeat(20));
+        editor.config.options.number = false;
+        editor.size = Size {
+            width: 10,
+            height: 5,
+        };
+        editor.ensure_visible();
+        type_keys(&mut editor, "gj");
+        assert_eq!(editor.buffer().map_or(0, |buffer| buffer.cursor), 10);
+        type_keys(&mut editor, "gk");
+        assert_eq!(editor.buffer().map_or(0, |buffer| buffer.cursor), 0);
+    }
+
+    #[test]
+    fn gj_counts_and_clamps() {
+        let mut editor = editor_with(&"a".repeat(30));
+        editor.config.options.number = false;
+        editor.size = Size {
+            width: 10,
+            height: 5,
+        };
+        editor.ensure_visible();
+        type_keys(&mut editor, "9gj");
+        assert_eq!(editor.buffer().map_or(0, |buffer| buffer.cursor), 20);
+        type_keys(&mut editor, "gk");
+        assert_eq!(editor.buffer().map_or(0, |buffer| buffer.cursor), 10);
     }
 
     #[test]

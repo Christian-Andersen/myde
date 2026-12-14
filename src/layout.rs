@@ -185,6 +185,20 @@ fn advance_one(buffer: &Buffer, width: u16, wrap: bool, top: &mut (usize, usize)
     }
 }
 
+/// Char offset within `text` at or just past display column `column`.
+pub(crate) fn offset_at_column(text: &str, column: u16, tabstop: u16) -> usize {
+    let mut col = 0_u16;
+    let mut chars = 0_usize;
+    for grapheme in text.graphemes(true) {
+        if col >= column {
+            break;
+        }
+        col = col.saturating_add(grapheme_width(grapheme, col, tabstop));
+        chars += grapheme.chars().count();
+    }
+    chars
+}
+
 fn column_of(text: &str, chars: usize, tabstop: u16) -> u16 {
     let mut column = 0_u16;
     let mut seen = 0_usize;
@@ -246,6 +260,14 @@ mod tests {
         let width = 4;
         assert_eq!(row_of(&buffer, 0, 5, width, true), (1, 1));
         assert_eq!(row_of(&buffer, 0, 9, width, true), (2, 1));
+    }
+
+    #[test]
+    fn offset_at_column_tracks_display_width() {
+        assert_eq!(offset_at_column("ab\tc", 4, 4), 3);
+        assert_eq!(offset_at_column("ab\tc", 0, 4), 0);
+        assert_eq!(offset_at_column("a界b", 1, 4), 1);
+        assert_eq!(offset_at_column("a界b", 2, 4), 2);
     }
 
     #[test]
