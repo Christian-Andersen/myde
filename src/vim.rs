@@ -86,6 +86,14 @@ impl Registers {
     }
 }
 
+/// What `m`, `'`, and the grave accent are waiting for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingMark {
+    Set,
+    Quote,
+    Grave,
+}
+
 /// How a motion's endpoint translates into a range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MotionKind {
@@ -144,6 +152,52 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
         ed.pending_register = None;
         return;
     }
+    if let Some(pending) = ed.pending_mark {
+        ed.pending_mark = None;
+        match pending {
+            PendingMark::Set => {
+                if let Key::Char(c) = key.key
+                    && c.is_ascii_alphabetic()
+                    && let Some(buffer) = ed.buffer()
+                {
+                    ed.marks.insert(c, buffer.cursor);
+                }
+            }
+            PendingMark::Quote | PendingMark::Grave => {
+                let exact = pending == PendingMark::Grave;
+                match key.key {
+                    Key::Char('\'' | '`') => {
+                        if let Some(index) = ed.mark_prev {
+                            jump_to_mark(ed, index, exact);
+                        }
+                    }
+                    Key::Char(c) if c.is_ascii_alphabetic() => {
+                        if let Some(index) = ed.marks.get(&c).copied() {
+                            jump_to_mark(ed, index, exact);
+                        }
+                    }
+                    Key::Char(_)
+                    | Key::Enter
+                    | Key::Esc
+                    | Key::Tab
+                    | Key::Backspace
+                    | Key::Delete
+                    | Key::Insert
+                    | Key::Home
+                    | Key::End
+                    | Key::PageUp
+                    | Key::PageDown
+                    | Key::Up
+                    | Key::Down
+                    | Key::Left
+                    | Key::Right
+                    | Key::F(_)
+                    | Key::Null => {}
+                }
+            }
+        }
+        return;
+    }
     if ed.pending_g {
         ed.pending_g = false;
         if key.key == Key::Char('g') {
@@ -158,6 +212,18 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
     if ed.pending_window {
         ed.pending_window = false;
         handle_window_key(ed, key);
+        return;
+    }
+    if key.key == Key::Char('\'') {
+        ed.pending_mark = Some(PendingMark::Quote);
+        return;
+    }
+    if key.key == Key::Char('`') {
+        ed.pending_mark = Some(PendingMark::Grave);
+        return;
+    }
+    if key.key == Key::Char('m') {
+        ed.pending_mark = Some(PendingMark::Set);
         return;
     }
     if let Some(right) = ed.pending_shift {
@@ -562,6 +628,30 @@ const fn cancel_operator(ed: &mut Editor) {
     ed.textobj_inner = None;
     ed.pending_register = None;
     ed.pending_shift = None;
+    ed.pending_mark = None;
+}
+
+/// Jumps to a mark. The grave-accent form lands exactly; the quote form lands
+/// on the line's first non-blank.
+fn jump_to_mark(ed: &mut Editor, index: usize, exact: bool) {
+    let target = {
+        let Some(buffer) = ed.buffer() else {
+            return;
+        };
+        let last = buffer.len_chars().saturating_sub(1);
+        let index = index.min(last);
+        if exact {
+            index
+        } else {
+            first_non_blank(buffer, buffer.line_of(index))
+        }
+    };
+    let previous = ed.buffer().map(|buffer| buffer.cursor);
+    if let Some(buffer) = ed.buffer_mut() {
+        buffer.cursor = target;
+    }
+    ed.mark_prev = previous;
+    clear_desired(ed);
 }
 
 fn enter_visual(ed: &mut Editor, mode: Mode) {

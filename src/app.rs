@@ -9,7 +9,8 @@ use crate::prompt::{Kind, Prompt};
 use crate::render;
 use crate::screen::{Rect, Screen, Size};
 use crate::view::{Leaf, Node, Split};
-use crate::vim::{self, Mode, Registers};
+use crate::vim::{self, Mode, PendingMark, Registers};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -53,8 +54,14 @@ pub(crate) struct Editor {
     pub(crate) pending_window: bool,
     /// Set while `>`/`<` waits for its motion (`true` shifts right).
     pub(crate) pending_shift: Option<bool>,
+    /// `m`, `'`, or the grave accent waiting for its next key.
+    pub(crate) pending_mark: Option<PendingMark>,
     pub(crate) textobj_inner: Option<bool>,
     pub(crate) visual_anchor: Option<usize>,
+    pub(crate) marks: BTreeMap<char, usize>,
+    /// Where the last mark jump started, the target of the bare quote and
+    /// bare grave-accent marks.
+    pub(crate) mark_prev: Option<usize>,
     pub(crate) registers: Registers,
     pub(crate) clipboard: Option<String>,
     pub(crate) last_search: Option<String>,
@@ -100,8 +107,11 @@ impl Editor {
             pending_g: false,
             pending_window: false,
             pending_shift: None,
+            pending_mark: None,
             textobj_inner: None,
             visual_anchor: None,
+            marks: BTreeMap::new(),
+            mark_prev: None,
             registers: Registers::default(),
             clipboard: None,
             last_search: None,
@@ -860,6 +870,52 @@ pub(crate) fn version() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn editor_with(text: &str) -> Editor {
+        let mut editor = Editor::new(&Args::default());
+        if let Some(buffer) = editor.buffer_mut() {
+            buffer.insert(0, text);
+            buffer.cursor = 0;
+        }
+        editor
+    }
+
+    fn press(editor: &mut Editor, key: KeyPress) {
+        editor.handle_key(key);
+    }
+
+    fn type_keys(editor: &mut Editor, keys: &str) {
+        for key in keys.chars() {
+            press(editor, KeyPress::new(Key::Char(key), Mods::NONE));
+        }
+    }
+
+    fn text_of(editor: &Editor) -> String {
+        editor
+            .buffer()
+            .map_or_default(|buffer| buffer.slice_text(0, buffer.len_chars()))
+    }
+
+    #[test]
+    fn marks_set_and_jump_back() {
+        let mut editor = editor_with("one\ntwo\nthree\n");
+        type_keys(&mut editor, "Gmagg'a''x");
+        assert_eq!(text_of(&editor), "ne\ntwo\nthree\n");
+    }
+
+    #[test]
+    fn grave_accent_jumps_exactly() {
+        let mut editor = editor_with("  indented\n");
+        type_keys(&mut editor, "$ma0`ax");
+        assert_eq!(text_of(&editor), "  indente\n");
+    }
+
+    #[test]
+    fn quote_jumps_to_first_non_blank() {
+        let mut editor = editor_with("  indented\n");
+        type_keys(&mut editor, "$ma0'ax");
+        assert_eq!(text_of(&editor), "  ndented\n");
+    }
 
     #[test]
     fn parses_line_suffix_and_files() {
