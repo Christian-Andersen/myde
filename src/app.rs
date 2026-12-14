@@ -349,8 +349,15 @@ impl Editor {
             },
             "q" | "quit" => self.request_quit(false),
             "q!" => self.quit_now(0),
-            "wq" | "x" | "xit" => {
+            "wq" => {
                 if self.save_active() {
+                    self.quit_now(0);
+                }
+            }
+            "x" | "xit" => {
+                // :x writes only when the buffer changed since the last save.
+                let changed = self.buffer().is_some_and(|buffer| buffer.dirty);
+                if !changed || self.save_active() {
                     self.quit_now(0);
                 }
             }
@@ -1821,5 +1828,21 @@ mod tests {
         if let Ok(Invocation::Run(args)) = parsed {
             assert_eq!(args.files.len(), 1);
         }
+    }
+
+    #[test]
+    fn x_quits_a_clean_buffer_without_writing() {
+        let mut editor = Editor::new(&Args::default());
+        ex(&mut editor, "x");
+        assert_eq!(editor.quit, Some(0));
+    }
+
+    #[test]
+    fn x_stays_when_the_save_of_a_dirty_buffer_fails() {
+        let mut editor = editor_with("abc");
+        ex(&mut editor, "x");
+        // The scratch buffer has no file name, so the save fails and the
+        // editor stays open, like vim's :x on an unnamed buffer.
+        assert_eq!(editor.quit, None);
     }
 }
