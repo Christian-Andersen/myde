@@ -14,6 +14,8 @@ pub(crate) enum Split {
 pub(crate) struct Leaf {
     pub(crate) id: u64,
     pub(crate) buffer: usize,
+    /// Terminal index in `Editor.terminals`, if this is a terminal pane.
+    pub(crate) terminal: Option<usize>,
     pub(crate) top_line: usize,
     pub(crate) top_seg: usize,
     /// Column to keep when moving vertically.
@@ -186,6 +188,7 @@ mod tests {
         Leaf {
             id,
             buffer: 0,
+            terminal: None,
             top_line: 0,
             top_seg: 0,
             desired: None,

@@ -99,6 +99,7 @@ pub(crate) struct Theme {
     pub(crate) insert_mode: Style,
     pub(crate) visual_mode: Style,
     pub(crate) operator_mode: Style,
+    pub(crate) terminal_mode: Style,
 }
 
 impl Theme {
@@ -120,6 +121,7 @@ impl Theme {
         insert_mode: Style::new(rgb(0x79, 0xc0, 0xff), rgb(0x22, 0x28, 0x30)).bold(),
         visual_mode: Style::new(rgb(0xd2, 0xa8, 0xff), rgb(0x22, 0x28, 0x30)).bold(),
         operator_mode: Style::new(rgb(0xff, 0xa6, 0x57), rgb(0x22, 0x28, 0x30)).bold(),
+        terminal_mode: Style::new(rgb(0x39, 0xc5, 0xcf), rgb(0x22, 0x28, 0x30)).bold(),
     };
 }
 

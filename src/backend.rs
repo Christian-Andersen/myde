@@ -151,6 +151,7 @@ pub(crate) fn run(args: &Args) -> io::Result<ExitCode> {
     let mut code = 0_u8;
     loop {
         editor.resize(backend.size());
+        editor.pump_terminals();
         let screen = editor.render();
         backend.present(&screen)?;
         if let Some(clipboard) = editor.take_clipboard() {

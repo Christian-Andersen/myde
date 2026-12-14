@@ -36,12 +36,70 @@ pub(crate) fn render(ed: &Editor, size: Size) -> Screen {
     screen
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "terminal and buffer rendering share this function"
+)]
 fn render_pane(ed: &Editor, id: u64, rect: Rect, screen: &mut Screen) {
     let theme = ed.config.theme;
     let active = id == ed.active;
     let Some(leaf) = ed.root.as_ref().and_then(|root| root.find(id)).copied() else {
         return;
     };
+
+    // Terminal pane: render the terminal grid.
+    if let Some(term_idx) = leaf.terminal {
+        let Some(terminal) = ed.terminals.get(term_idx) else {
+            screen.fill(rect, theme.error);
+            return;
+        };
+
+        let status_height = u16::from(rect.height >= 2);
+        let content_height = rect.height.saturating_sub(status_height);
+
+        // Render the terminal viewport.
+        let viewport = terminal.viewport(usize::from(content_height));
+        for (row_idx, row) in viewport.iter().enumerate() {
+            let y = rect
+                .y
+                .saturating_add(u16::try_from(row_idx).unwrap_or(u16::MAX));
+            for (col_idx, cell) in row.iter().enumerate().take(usize::from(rect.width)) {
+                let x = rect
+                    .x
+                    .saturating_add(u16::try_from(col_idx).unwrap_or(u16::MAX));
+                screen.put(x, y, cell.grapheme.clone(), cell.style);
+            }
+        }
+
+        // Draw the cursor if the terminal is at the bottom and cursor is visible.
+        if active && terminal.at_bottom() && terminal.cursor_visible() {
+            let (cx, cy) = terminal.cursor();
+            if cy < content_height {
+                let x = rect.x.saturating_add(cx);
+                let y = rect.y.saturating_add(cy);
+                screen.set_cursor(Some(Position { x, y }));
+            }
+        }
+
+        // Status line.
+        if status_height > 0 {
+            let y = rect.y.saturating_add(content_height);
+            let status = terminal
+                .title()
+                .or_else(|| terminal.cwd())
+                .unwrap_or("terminal");
+            let label = format!(" {status} ");
+            let style = if active {
+                theme.status_active
+            } else {
+                theme.status
+            };
+            screen.fill(Rect::new(rect.x, y, rect.width, 1), style);
+            screen.draw_str(rect.x, y, rect.right(), &label, style);
+        }
+        return;
+    }
+
     let Some(buffer) = ed.buffers.get(leaf.buffer) else {
         screen.fill(rect, theme.error);
         return;
@@ -214,6 +272,7 @@ const fn mode_style(mode: Mode, theme: &Theme) -> crate::screen::Style {
         Mode::Insert | Mode::Replace => theme.insert_mode,
         Mode::VisualChar | Mode::VisualLine => theme.visual_mode,
         Mode::Operator(_) => theme.operator_mode,
+        Mode::Terminal => theme.terminal_mode,
     }
 }
 

@@ -43,6 +43,10 @@ pub(crate) struct Selection {
 pub(crate) struct Editor {
     pub(crate) config: Config,
     pub(crate) buffers: Vec<Buffer>,
+    /// Terminal panes, indexed by `Leaf.terminal`.
+    pub(crate) terminals: Vec<crate::term::Terminal>,
+    /// PTY handles for terminal panes, indexed by `Leaf.terminal`.
+    pub(crate) ptys: Vec<crate::pty::PtyChild>,
     pub(crate) root: Option<Node>,
     pub(crate) active: u64,
     next_pane: u64,
@@ -99,9 +103,12 @@ impl Editor {
         let mut editor = Self {
             config: Config::default(),
             buffers,
+            terminals: Vec::new(),
+            ptys: Vec::new(),
             root: Some(Node::leaf(Leaf {
                 id: 0,
                 buffer: 0,
+                terminal: None,
                 top_line: 0,
                 top_seg: 0,
                 desired: None,
@@ -147,6 +154,7 @@ impl Editor {
                 let leaf = Leaf {
                     id,
                     buffer: index,
+                    terminal: None,
                     top_line: 0,
                     top_seg: 0,
                     desired: None,
@@ -181,6 +189,24 @@ impl Editor {
             self.handle_prompt_key(key);
             return;
         }
+
+        // Terminal mode: all keys go to the pty except C-\ which returns to Normal.
+        if self.mode == Mode::Terminal {
+            if key == KeyPress::ctrl(Key::Char('\\')) {
+                self.mode = Mode::Normal;
+                return;
+            }
+            // Encode the key and send it to the pty.
+            if let Some(leaf) = self.leaf()
+                && let Some(term_idx) = leaf.terminal
+                && let Some(pty) = self.ptys.get(term_idx)
+                && let Some(bytes) = crate::term::encode_key(key)
+            {
+                pty.write(&bytes);
+            }
+            return;
+        }
+
         if !matches!(self.mode, Mode::Insert | Mode::Replace) {
             let binding = config::bindings()
                 .iter()
@@ -214,6 +240,46 @@ impl Editor {
             buffer.cursor = at.saturating_add(normalized.chars().count());
             if grouped {
                 buffer.end_group();
+            }
+        }
+    }
+
+    /// Processes PTY events for all terminal panes.
+    ///
+    /// This should be called from the backend loop before rendering. It:
+    /// - Reads data from PTYs and feeds it to terminal models
+    /// - Writes responses (DSR, DA) back to PTYs
+    /// - Updates the editor clipboard from OSC 52 sequences
+    /// - Detects when child processes exit
+    pub(crate) fn pump_terminals(&mut self) {
+        for (idx, pty) in self.ptys.iter_mut().enumerate() {
+            // Read all pending events from this PTY.
+            while let Some(event) = pty.try_recv() {
+                match event {
+                    crate::pty::TermEvent::Data(data) => {
+                        // Feed data to the terminal model.
+                        if let Some(terminal) = self.terminals.get_mut(idx) {
+                            terminal.feed(&data);
+
+                            // Write any responses (DSR, DA) back to the PTY.
+                            let responses = terminal.take_responses();
+                            if !responses.is_empty() {
+                                for response in responses {
+                                    pty.write(response.as_bytes());
+                                }
+                            }
+
+                            // Update clipboard from OSC 52.
+                            if let Some(clipboard) = terminal.take_clipboard() {
+                                self.clipboard = Some(clipboard);
+                            }
+                        }
+                    }
+                    crate::pty::TermEvent::Exited(code) => {
+                        // Child exited. We could update the status line here.
+                        let _ = code;
+                    }
+                }
             }
         }
     }
@@ -287,6 +353,10 @@ impl Editor {
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "ex command dispatch is a large match"
+    )]
     fn run_ex(&mut self, line: &str) {
         if line.is_empty() {
             return;
@@ -378,6 +448,7 @@ impl Editor {
                     .and_then(|path| self.open_buffer(Path::new(path)));
                 self.split_active(Split::Cols, buffer);
             }
+            "term" | "terminal" => self.spawn_terminal(),
             "set" => self.apply_set(&arguments),
             "cd" => match arguments.first() {
                 Some(path) => match std::env::set_current_dir(path) {
@@ -796,6 +867,7 @@ impl Editor {
         let new_leaf = Leaf {
             id,
             buffer: buffer.unwrap_or(leaf.buffer),
+            terminal: None,
             top_line: leaf.top_line,
             top_seg: leaf.top_seg,
             desired: None,
@@ -805,6 +877,61 @@ impl Editor {
         }
         self.active = id;
         self.ensure_visible();
+    }
+
+    /// Spawns a new terminal pane with a shell.
+    fn spawn_terminal(&mut self) {
+        let Some(leaf) = self.leaf() else {
+            return;
+        };
+
+        // Calculate terminal size (pane height minus 1 for status line).
+        let size = self.size;
+        let rows = size.height.saturating_sub(1).max(1);
+        let cols = size.width.max(1);
+
+        // Create the terminal model.
+        let terminal = crate::term::Terminal::new(cols, rows);
+
+        // Spawn the PTY with the user's shell.
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| String::from("/bin/sh"));
+        let mut cmd = portable_pty::CommandBuilder::new(&shell);
+        cmd.env("TERM", "xterm-256color");
+
+        match crate::pty::PtyChild::spawn(cmd, rows, cols) {
+            Ok(pty) => {
+                let term_idx = self.terminals.len();
+                let pty_idx = self.ptys.len();
+
+                self.terminals.push(terminal);
+                self.ptys.push(pty);
+
+                // Create a new leaf with the terminal index.
+                let id = self.next_pane;
+                self.next_pane += 1;
+                let new_leaf = Leaf {
+                    id,
+                    buffer: leaf.buffer,
+                    terminal: Some(term_idx),
+                    top_line: 0,
+                    top_seg: 0,
+                    desired: None,
+                };
+
+                if let Some(root) = self.root.as_mut() {
+                    root.split(leaf.id, new_leaf, Split::Rows);
+                }
+                self.active = id;
+                self.ensure_visible();
+
+                // Enter terminal mode.
+                self.mode = Mode::Terminal;
+                let _ = pty_idx; // Suppress unused variable warning.
+            }
+            Err(error) => {
+                self.message_error(format!("terminal: {error}"));
+            }
+        }
     }
 
     fn close_active(&mut self) {

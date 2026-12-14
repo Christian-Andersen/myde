@@ -30,6 +30,8 @@ pub(crate) enum Mode {
     VisualChar,
     VisualLine,
     Operator(Operator),
+    /// Terminal pane: all keys go to the pty except the leader `C-\`.
+    Terminal,
 }
 
 impl Mode {
@@ -42,6 +44,7 @@ impl Mode {
             Self::Operator(Operator::Delete) => "DELETE",
             Self::Operator(Operator::Change) => "CHANGE",
             Self::Operator(Operator::Yank) => "YANK",
+            Self::Terminal => "TERMINAL",
         }
     }
 }
@@ -244,6 +247,7 @@ fn dispatch(ed: &mut Editor, key: KeyPress) {
         Mode::Insert | Mode::Replace => handle_insert(ed, key),
         Mode::VisualChar | Mode::VisualLine => handle_visual(ed, key),
         Mode::Operator(operator) => handle_operator(ed, operator, key),
+        Mode::Terminal => {} // Handled in app.rs handle_key.
     }
 }
 

@@ -16,10 +16,6 @@ pub(crate) enum Color {
     #[default]
     Default,
     /// One of the 256 indexed colours.
-    #[expect(
-        dead_code,
-        reason = "the compiled-in theme uses true colour; indexed stays for later backends"
-    )]
     Indexed(u8),
     /// 24-bit colour; backends may approximate.
     Rgb(u8, u8, u8),
@@ -44,6 +40,12 @@ impl Attrs {
     #[must_use]
     pub(crate) const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
+    }
+
+    /// The attributes with `other` cleared.
+    #[must_use]
+    pub(crate) const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
     }
 }
 

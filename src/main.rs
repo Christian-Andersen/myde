@@ -8,8 +8,10 @@ mod config;
 mod key;
 mod layout;
 mod prompt;
+mod pty;
 mod render;
 mod screen;
+mod term;
 mod view;
 mod vim;
 
