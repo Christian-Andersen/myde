@@ -1,0 +1,310 @@
+//! Turns the editor state into a frame. Painter's order: panes, then the
+//! minibuffer, then overlays.
+
+use crate::app::{Editor, Selection};
+use crate::buffer::Buffer;
+use crate::command::Command;
+use crate::config::Theme;
+use crate::layout::{self, Row};
+use crate::prompt::{Kind, Prompt};
+use crate::screen::{Grapheme, Position, Rect, Screen, Size};
+use crate::vim::Mode;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+/// Builds one complete frame.
+pub(crate) fn render(ed: &Editor, size: Size) -> Screen {
+    let theme = ed.config.theme;
+    let mut screen = Screen::new(size);
+    screen.clear(theme.bg);
+    if size.width < 4 || size.height < 3 {
+        screen.draw_str(0, 0, size.width, "window too small", theme.error);
+        return screen;
+    }
+
+    let mut rects = Vec::new();
+    if let Some(root) = &ed.root {
+        root.rects(ed.content_rect(), &mut rects);
+    }
+    for (id, rect) in rects {
+        if rect.width <= 1 || rect.height == 0 {
+            continue;
+        }
+        render_pane(ed, id, rect, &mut screen);
+    }
+    draw_minibuffer(ed, &mut screen);
+    screen
+}
+
+fn render_pane(ed: &Editor, id: u64, rect: Rect, screen: &mut Screen) {
+    let theme = ed.config.theme;
+    let active = id == ed.active;
+    let Some(leaf) = ed.root.as_ref().and_then(|root| root.find(id)).copied() else {
+        return;
+    };
+    let Some(buffer) = ed.buffers.get(leaf.buffer) else {
+        screen.fill(rect, theme.error);
+        return;
+    };
+
+    let status_height = u16::from(rect.height >= 2);
+    let content_height = rect.height.saturating_sub(status_height);
+    let gutter = ed.gutter_width(rect, buffer);
+    let text_x = rect.x.saturating_add(gutter);
+    let text_width = ed.text_width(rect, buffer);
+    let cursor_line = buffer.line_of(buffer.cursor);
+    let selection = ed.selection();
+    let digits = buffer.line_count().max(1).to_string().len();
+
+    let rows = if content_height == 0 {
+        Vec::new()
+    } else {
+        layout::viewport_rows(
+            buffer,
+            text_width,
+            ed.config.options.wrap,
+            content_height,
+            (leaf.top_line, leaf.top_seg),
+        )
+    };
+
+    for (index, row) in rows.iter().enumerate() {
+        let y = rect
+            .y
+            .saturating_add(u16::try_from(index).unwrap_or(u16::MAX));
+        if active && row.line == cursor_line {
+            screen.fill(Rect::new(rect.x, y, rect.width, 1), theme.current_line);
+        }
+        if gutter > 0 && row.seg == 0 {
+            let label = format!("{:>width$}", row.line + 1, width = digits);
+            let style = if active && row.line == cursor_line {
+                theme.gutter_active
+            } else {
+                theme.gutter
+            };
+            screen.draw_str(rect.x, y, text_x, &label, style);
+        }
+        draw_row(
+            screen,
+            buffer,
+            *row,
+            Rect::new(text_x, y, text_width, 1),
+            &theme,
+            selection,
+        );
+    }
+
+    if status_height == 1 {
+        draw_status(ed, buffer, rect, active, screen);
+    }
+
+    if active {
+        let (cursor_seg, column) = layout::row_of(
+            buffer,
+            cursor_line,
+            buffer.cursor,
+            text_width,
+            ed.config.options.wrap,
+        );
+        if let Some(index) = rows
+            .iter()
+            .position(|row| row.line == cursor_line && row.seg == cursor_seg)
+        {
+            let y = rect
+                .y
+                .saturating_add(u16::try_from(index).unwrap_or(u16::MAX));
+            let x = text_x.saturating_add(column.min(text_width.saturating_sub(1)));
+            screen.set_cursor(Some(Position { x, y }));
+        }
+    }
+}
+
+fn draw_row(
+    screen: &mut Screen,
+    buffer: &Buffer,
+    row: Row,
+    rect: Rect,
+    theme: &Theme,
+    selection: Option<Selection>,
+) {
+    let text = buffer.line_text(row.line);
+    let line_start = buffer.line_start(row.line);
+    let tabstop = buffer.tabstop.max(1);
+    let linewise = selection.is_some_and(|selection| {
+        selection.linewise && selection.start <= line_start && line_start < selection.end
+    });
+    if linewise {
+        screen.fill(rect, theme.selection);
+    }
+
+    let mut column = 0_u16;
+    let mut chars = 0_usize;
+    let mut x = rect.x;
+    let max_x = rect.right();
+    for grapheme in text.graphemes(true) {
+        if chars >= row.end || x >= max_x {
+            break;
+        }
+        let count = grapheme.chars().count();
+        if chars < row.start {
+            chars += count;
+            continue;
+        }
+        let width = if grapheme == "\t" {
+            tabstop - column % tabstop
+        } else {
+            u16::try_from(UnicodeWidthStr::width(grapheme)).unwrap_or(u16::MAX)
+        };
+        let index = line_start.saturating_add(chars);
+        let selected = linewise
+            || selection.is_some_and(|selection| index >= selection.start && index < selection.end);
+        let style = if selected { theme.selection } else { theme.fg };
+        if grapheme == "\t" {
+            let stop = x.saturating_add(width).min(max_x);
+            while x < stop {
+                screen.put(x, rect.y, Grapheme::Blank, style);
+                x = x.saturating_add(1);
+            }
+        } else {
+            x = screen.draw_str(x, rect.y, max_x, grapheme, style);
+        }
+        column = column.saturating_add(width);
+        chars += count;
+    }
+}
+
+fn draw_status(ed: &Editor, buffer: &Buffer, rect: Rect, active: bool, screen: &mut Screen) {
+    let theme = ed.config.theme;
+    let y = rect.bottom().saturating_sub(1);
+    let style = if active {
+        theme.status_active
+    } else {
+        theme.status
+    };
+    screen.fill(Rect::new(rect.x, y, rect.width, 1), style);
+
+    let mut left = String::from(" ");
+    left.push_str(&buffer.name);
+    if buffer.dirty {
+        left.push_str(" [+]");
+    }
+    screen.draw_str(rect.x, y, rect.right(), &left, style);
+
+    let line = buffer.line_of(buffer.cursor);
+    let column = buffer.column_at(buffer.cursor);
+    let (right, right_style) = if active {
+        (
+            format!("{}  {}:{} ", ed.mode.label(), line + 1, column + 1),
+            mode_style(ed.mode, &theme),
+        )
+    } else {
+        (
+            format!("{}  {}:{} ", buffer.language.name, line + 1, column + 1),
+            style,
+        )
+    };
+    let width = u16::try_from(UnicodeWidthStr::width(right.as_str())).unwrap_or(u16::MAX);
+    let x = rect.right().saturating_sub(width).max(rect.x);
+    screen.draw_str(x, y, rect.right(), &right, right_style);
+}
+
+const fn mode_style(mode: Mode, theme: &Theme) -> crate::screen::Style {
+    match mode {
+        Mode::Normal => theme.normal_mode,
+        Mode::Insert | Mode::Replace => theme.insert_mode,
+        Mode::VisualChar | Mode::VisualLine => theme.visual_mode,
+        Mode::Operator(_) => theme.operator_mode,
+    }
+}
+
+fn draw_minibuffer(ed: &Editor, screen: &mut Screen) {
+    let theme = ed.config.theme;
+    let size = screen.size();
+    let y = size.height.saturating_sub(1);
+    let style = match &ed.message {
+        Some((_text, true)) => theme.error,
+        Some((_text, false)) => theme.message,
+        None => theme.message,
+    };
+    screen.fill(Rect::new(0, y, size.width, 1), style);
+
+    if let Some(prompt) = &ed.prompt {
+        draw_prompt(ed, prompt, screen, y, style);
+    } else if let Some((text, _error)) = &ed.message {
+        screen.draw_str(1, y, size.width, text, style);
+    }
+}
+
+fn draw_prompt(
+    ed: &Editor,
+    prompt: &Prompt,
+    screen: &mut Screen,
+    y: u16,
+    style: crate::screen::Style,
+) {
+    let size = screen.size();
+    let prefix = prompt.prefix();
+    let x = screen.draw_str(0, y, size.width, prefix, style);
+    screen.draw_str(x, y, size.width, &prompt.text, style);
+
+    let before: String = prompt.text.chars().take(prompt.cursor).collect();
+    let prefix_width = u16::try_from(UnicodeWidthStr::width(prefix)).unwrap_or(0);
+    let text_width = u16::try_from(UnicodeWidthStr::width(before.as_str())).unwrap_or(0);
+    let cursor = prefix_width.saturating_add(text_width);
+    screen.set_cursor(Some(Position {
+        x: cursor.min(size.width.saturating_sub(1)),
+        y,
+    }));
+
+    if prompt.kind == Kind::Palette {
+        draw_palette(ed, prompt, screen);
+    }
+}
+
+fn draw_palette(ed: &Editor, prompt: &Prompt, screen: &mut Screen) {
+    let theme = ed.config.theme;
+    let matches = prompt.matches();
+    if matches.is_empty() {
+        return;
+    }
+    let size = screen.size();
+    let available = size.height.saturating_sub(2).min(8);
+    if available == 0 {
+        return;
+    }
+    let count = u16::try_from(matches.len())
+        .unwrap_or(u16::MAX)
+        .min(available);
+    let top = size.height.saturating_sub(1).saturating_sub(count);
+    let selected = prompt.selected.min(matches.len().saturating_sub(1));
+    let first = selected.saturating_sub(usize::from(count).saturating_sub(1));
+
+    for (offset, name) in matches
+        .iter()
+        .skip(first)
+        .take(usize::from(count))
+        .enumerate()
+    {
+        let y = top.saturating_add(u16::try_from(offset).unwrap_or(u16::MAX));
+        let is_selected = first + offset == selected;
+        let style = if is_selected {
+            screen.fill(Rect::new(0, y, size.width, 1), theme.popup_selected);
+            theme.popup_selected
+        } else {
+            theme.popup
+        };
+        let hint_style = if is_selected {
+            crate::screen::Style {
+                fg: theme.hint.fg,
+                bg: theme.popup_selected.bg,
+                attrs: theme.hint.attrs,
+            }
+        } else {
+            theme.hint
+        };
+        let hint = Command::from_name(name).map_or("", |command| command.description());
+        let text = format!(" {name}  ");
+        let x = screen.draw_str(0, y, size.width, &text, style);
+        screen.draw_str(x, y, size.width, hint, hint_style);
+    }
+}
