@@ -9,7 +9,7 @@ use crate::prompt::{Kind, Prompt};
 use crate::render;
 use crate::screen::{Rect, Screen, Size};
 use crate::view::{Leaf, Node, Split};
-use crate::vim::{self, Mode, Pending, Recording, Registers};
+use crate::vim::{self, FindState, Mode, Pending, Recording, Registers};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -68,6 +68,8 @@ pub(crate) struct Editor {
     /// Where the last mark jump started, the target of the bare quote and
     /// bare grave-accent marks.
     pub(crate) mark_prev: Option<usize>,
+    /// The last `f`/`t`/`F`/`T` search, repeated by `;` and `,`.
+    pub(crate) last_find: Option<FindState>,
     pub(crate) registers: Registers,
     pub(crate) clipboard: Option<String>,
     pub(crate) last_search: Option<String>,
@@ -121,6 +123,7 @@ impl Editor {
             last_macro: None,
             marks: BTreeMap::new(),
             mark_prev: None,
+            last_find: None,
             registers: Registers::default(),
             clipboard: None,
             last_search: None,
@@ -1493,6 +1496,162 @@ mod tests {
         ex(&mut editor, "1,2y");
         let yanked = editor.registers.unnamed.text.clone();
         assert_eq!(yanked, "a\nb\n");
+    }
+
+    fn cursor_of(editor: &Editor) -> usize {
+        editor.buffer().map_or(0, |buffer| buffer.cursor)
+    }
+
+    #[test]
+    fn r_replaces_the_char_under_cursor() {
+        let mut editor = editor_with("abcdef\n");
+        type_keys(&mut editor, "rX");
+        assert_eq!(text_of(&editor), "Xbcdef\n");
+        assert_eq!(cursor_of(&editor), 0);
+    }
+
+    #[test]
+    fn r_count_replaces_and_never_reaches_past_the_line() {
+        let mut editor = editor_with("abcdef\n");
+        type_keys(&mut editor, "3rX");
+        assert_eq!(text_of(&editor), "XXXdef\n");
+        assert_eq!(cursor_of(&editor), 2);
+
+        let mut editor = editor_with("ab\n");
+        type_keys(&mut editor, "5rX");
+        assert_eq!(text_of(&editor), "ab\n");
+    }
+
+    #[test]
+    fn r_enter_replaces_with_one_line_break() {
+        let mut editor = editor_with("ab\ncd\n");
+        type_keys(&mut editor, "r");
+        press(&mut editor, KeyPress::new(Key::Enter, Mods::NONE));
+        assert_eq!(text_of(&editor), "\nb\ncd\n");
+        assert_eq!(cursor_of(&editor), 1);
+    }
+
+    #[test]
+    fn dot_repeats_a_replace() {
+        let mut editor = editor_with("abcdef\n");
+        type_keys(&mut editor, "3rX.");
+        assert_eq!(text_of(&editor), "XXXXXf\n");
+    }
+
+    #[test]
+    fn s_deletes_one_char_and_inserts() {
+        let mut editor = editor_with("abc\n");
+        type_keys(&mut editor, "s\u{1b}");
+        assert_eq!(text_of(&editor), "bc\n");
+        assert_eq!(cursor_of(&editor), 0);
+
+        let mut editor = editor_with("abc\n");
+        type_keys(&mut editor, "2s\u{1b}");
+        assert_eq!(text_of(&editor), "c\n");
+    }
+
+    #[test]
+    fn s_yanks_the_deleted_char() {
+        let mut editor = editor_with("ab\n");
+        type_keys(&mut editor, "s\u{1b}p");
+        assert_eq!(text_of(&editor), "ba\n");
+    }
+
+    #[test]
+    fn s_on_a_blank_line_inserts_at_the_newline() {
+        let mut editor = editor_with("a\n\nb\n");
+        type_keys(&mut editor, "jsz\u{1b}");
+        assert_eq!(text_of(&editor), "a\nz\nb\n");
+    }
+
+    #[test]
+    fn upper_s_replaces_the_whole_line() {
+        let mut editor = editor_with("a\nb\nc\n");
+        type_keys(&mut editor, "Sz");
+        assert_eq!(editor.mode, Mode::Insert);
+        press(&mut editor, KeyPress::new(Key::Esc, Mods::NONE));
+        assert_eq!(text_of(&editor), "z\nb\nc\n");
+
+        let mut editor = editor_with("a\nb\nc\nd\n");
+        type_keys(&mut editor, "2Sz\u{1b}");
+        assert_eq!(text_of(&editor), "z\nc\nd\n");
+    }
+
+    #[test]
+    fn f_moves_to_the_char() {
+        let mut editor = editor_with("a-b-a-b\n");
+        type_keys(&mut editor, "f-");
+        assert_eq!(cursor_of(&editor), 1);
+
+        let mut editor = editor_with("xaxaxa\n");
+        type_keys(&mut editor, "2fx");
+        assert_eq!(cursor_of(&editor), 4);
+    }
+
+    #[test]
+    fn f_that_finds_nothing_does_not_move() {
+        let mut editor = editor_with("abc\n");
+        type_keys(&mut editor, "fz");
+        assert_eq!(cursor_of(&editor), 0);
+    }
+
+    #[test]
+    fn t_stops_before_the_char() {
+        let mut editor = editor_with("ab-cd\n");
+        type_keys(&mut editor, "t-");
+        assert_eq!(cursor_of(&editor), 1);
+    }
+
+    #[test]
+    fn upper_f_moves_to_the_char_on_the_left() {
+        let mut editor = editor_with("aXbXc\n");
+        type_keys(&mut editor, "$Fb");
+        assert_eq!(cursor_of(&editor), 2);
+    }
+
+    #[test]
+    fn semicolon_repeats_and_comma_reverses() {
+        let mut editor = editor_with("a-b-a-b\n");
+        type_keys(&mut editor, "f-;");
+        assert_eq!(cursor_of(&editor), 3);
+
+        let mut editor = editor_with("a-b-a-b\n");
+        type_keys(&mut editor, "3lf-,");
+        assert_eq!(cursor_of(&editor), 3);
+    }
+
+    #[test]
+    fn semicolon_without_a_previous_search_does_nothing() {
+        let mut editor = editor_with("abc\n");
+        type_keys(&mut editor, ";");
+        assert_eq!(cursor_of(&editor), 0);
+        assert_eq!(editor.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn df_and_dt_delete_through_the_found_char() {
+        let mut editor = editor_with("a-b-c\n");
+        type_keys(&mut editor, "df-");
+        assert_eq!(text_of(&editor), "b-c\n");
+
+        let mut editor = editor_with("a-b-c\n");
+        type_keys(&mut editor, "dt-");
+        assert_eq!(text_of(&editor), "-b-c\n");
+    }
+
+    #[test]
+    fn operator_repeat_finds_the_next_char() {
+        let mut editor = editor_with("a-b-c-d\n");
+        type_keys(&mut editor, "f-d;");
+        assert_eq!(text_of(&editor), "ac-d\n");
+    }
+
+    #[test]
+    fn visual_f_extends_the_selection() {
+        let mut editor = editor_with("a-b-a-b\n");
+        type_keys(&mut editor, "vf-");
+        assert_eq!(cursor_of(&editor), 1);
+        assert_eq!(editor.mode, Mode::VisualChar);
     }
 
     #[test]

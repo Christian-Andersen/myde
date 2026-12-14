@@ -119,6 +119,42 @@ pub(crate) enum Pending {
     Mark(PendingMark),
     /// `@` waits for a macro register.
     Macro,
+    /// `r` waits for the character to replace with.
+    Replace,
+    /// `f`, `t`, `F`, or `T` waits for the character to search for.
+    Find(FindKind),
+}
+
+/// Which of `f`, `t`, `F`, and `T` was pressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FindKind {
+    Forward,
+    Till,
+    Backward,
+    BackTill,
+}
+
+impl FindKind {
+    const fn forward(self) -> bool {
+        matches!(self, Self::Forward | Self::Till)
+    }
+
+    const fn till(self) -> bool {
+        matches!(self, Self::Till | Self::BackTill)
+    }
+}
+
+/// The last `f`/`t`/`F`/`T` search, repeated by `;` and `,`. The direction
+/// stored here is the one the key pressed: `;` repeats it and `,` reverses
+/// it, and neither overwrites it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FindState {
+    pub(crate) c: char,
+    pub(crate) forward: bool,
+    pub(crate) till: bool,
+    /// The character the last successful search matched; repeats scan past
+    /// this position rather than the cursor.
+    pub(crate) pos: usize,
 }
 
 /// What `m`, `'`, and the grave accent are waiting for.
@@ -272,6 +308,24 @@ const fn reset_pending(ed: &mut Editor) {
     reason = "one flat dispatch table is easier to audit than indirection"
 )]
 fn handle_normal(ed: &mut Editor, key: KeyPress) {
+    // `r` and `f`-style motions take their argument literally, digits
+    // included, so they are handled before counts accumulate.
+    if ed.pending == Some(Pending::Replace) {
+        ed.pending = None;
+        let count = take_count(ed);
+        if let Some(c) = replace_char_for(key) {
+            replace_chars(ed, c, count);
+        }
+        return;
+    }
+    if let Some(Pending::Find(kind)) = ed.pending {
+        ed.pending = None;
+        let count = take_count(ed);
+        if let Key::Char(c) = key.key {
+            find_motion(ed, c, kind, count);
+        }
+        return;
+    }
     if accumulate_count(ed, key) {
         return;
     }
@@ -497,6 +551,21 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
             delete_to_end(ed);
             start_insert(ed, false);
         }
+        Key::Char('s') => {
+            delete_chars(ed, count, false);
+            start_insert(ed, false);
+        }
+        Key::Char('S') => linewise_operator(ed, Operator::Change, count),
+        Key::Char('r') if !key.mods.contains(Mods::CTRL) => {
+            ed.pending = Some(Pending::Replace);
+            ed.count = (count > 1).then(|| u32::try_from(count).unwrap_or(u32::MAX));
+        }
+        Key::Char('f') => enter_find(ed, FindKind::Forward, count),
+        Key::Char('t') => enter_find(ed, FindKind::Till, count),
+        Key::Char('F') => enter_find(ed, FindKind::Backward, count),
+        Key::Char('T') => enter_find(ed, FindKind::BackTill, count),
+        Key::Char(';') => repeat_char_search(ed, false, count),
+        Key::Char(',') => repeat_char_search(ed, true, count),
         Key::Char('d') => enter_operator(ed, Operator::Delete, count),
         Key::Char('c') => enter_operator(ed, Operator::Change, count),
         Key::Char('y') => enter_operator(ed, Operator::Yank, count),
@@ -609,6 +678,14 @@ fn handle_insert(ed: &mut Editor, key: KeyPress) {
 }
 
 fn handle_visual(ed: &mut Editor, key: KeyPress) {
+    if let Some(Pending::Find(kind)) = ed.pending {
+        ed.pending = None;
+        let count = take_count(ed);
+        if let Key::Char(c) = key.key {
+            find_motion(ed, c, kind, count);
+        }
+        return;
+    }
     if accumulate_count(ed, key) {
         return;
     }
@@ -643,6 +720,12 @@ fn handle_visual(ed: &mut Editor, key: KeyPress) {
         Key::Char('c') => apply_visual(ed, Operator::Change),
         Key::Char('>') => apply_shift_visual(ed, true),
         Key::Char('<') => apply_shift_visual(ed, false),
+        Key::Char('f') => enter_find(ed, FindKind::Forward, count),
+        Key::Char('t') => enter_find(ed, FindKind::Till, count),
+        Key::Char('F') => enter_find(ed, FindKind::Backward, count),
+        Key::Char('T') => enter_find(ed, FindKind::BackTill, count),
+        Key::Char(';') => repeat_char_search(ed, false, count),
+        Key::Char(',') => repeat_char_search(ed, true, count),
         Key::Char(_)
         | Key::Enter
         | Key::Tab
@@ -658,7 +741,28 @@ fn handle_visual(ed: &mut Editor, key: KeyPress) {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flat dispatch table is easier to audit than indirection"
+)]
 fn handle_operator(ed: &mut Editor, operator: Operator, key: KeyPress) {
+    // The `f`-style character is literal, so it is handled before counts.
+    if let Some(Pending::Find(kind)) = ed.pending {
+        ed.pending = None;
+        let count = take_count(ed);
+        if let Key::Char(c) = key.key {
+            let forward = kind.forward();
+            let till = kind.till();
+            let from = ed.buffer().map_or(0, |buffer| buffer.cursor);
+            match find_operator(ed, c, forward, till, count, from, forward) {
+                Some((start, end)) => apply_operator(ed, operator, start, end, false),
+                None => cancel_operator(ed),
+            }
+        } else {
+            cancel_operator(ed);
+        }
+        return;
+    }
     if accumulate_count(ed, key) {
         return;
     }
@@ -728,6 +832,12 @@ fn handle_operator(ed: &mut Editor, operator: Operator, key: KeyPress) {
         Key::Char('y') if operator == Operator::Yank => {
             linewise_operator(ed, operator, count);
         }
+        Key::Char('f') => enter_find(ed, FindKind::Forward, count),
+        Key::Char('t') => enter_find(ed, FindKind::Till, count),
+        Key::Char('F') => enter_find(ed, FindKind::Backward, count),
+        Key::Char('T') => enter_find(ed, FindKind::BackTill, count),
+        Key::Char(';') => repeat_find_operator(ed, operator, false, count),
+        Key::Char(',') => repeat_find_operator(ed, operator, true, count),
         Key::Char(_)
         | Key::Enter
         | Key::Esc
@@ -1436,6 +1546,206 @@ fn bracket_object(
         index += 1;
     }
     None
+}
+
+/// The character `r` replaces with: Enter becomes a line break and Tab a tab.
+const fn replace_char_for(key: KeyPress) -> Option<char> {
+    match key.key {
+        Key::Char(c) => Some(c),
+        Key::Enter => Some('\n'),
+        Key::Tab => Some('\t'),
+        Key::Esc
+        | Key::Backspace
+        | Key::Delete
+        | Key::Insert
+        | Key::Home
+        | Key::End
+        | Key::PageUp
+        | Key::PageDown
+        | Key::Up
+        | Key::Down
+        | Key::Left
+        | Key::Right
+        | Key::F(_)
+        | Key::Null => None,
+    }
+}
+
+/// `r{char}`: replaces `count` characters starting at the cursor. Vim does
+/// nothing when the count reaches past the end of the line, and `r<CR>`
+/// replaces the characters with a single line break.
+fn replace_chars(ed: &mut Editor, c: char, count: usize) {
+    let Some(buffer) = ed.buffer_mut() else {
+        return;
+    };
+    let line = buffer.line_of(buffer.cursor);
+    let start = buffer.cursor;
+    let end = buffer.line_end(line);
+    if start >= end || count > end - start {
+        return;
+    }
+    let stop = start + count;
+    buffer.begin_group();
+    if c == '\n' {
+        buffer.delete(start, stop);
+        buffer.insert(start, "\n");
+        buffer.cursor = start + 1;
+    } else {
+        let mut encoded = [0_u8; 4];
+        let text = c.encode_utf8(&mut encoded);
+        let mut at = start;
+        while at < stop {
+            buffer.replace(at, at + 1, text);
+            at += 1;
+        }
+        buffer.cursor = stop - 1;
+    }
+    buffer.end_group();
+    clear_desired(ed);
+}
+
+/// Finds the `count`-th occurrence of `c` strictly past `from` on its line,
+/// returning the matched position and the cursor target after the till
+/// offset.
+fn find_occurrence(
+    buffer: &Buffer,
+    c: char,
+    forward: bool,
+    till: bool,
+    count: usize,
+    from: usize,
+) -> Option<(usize, usize)> {
+    let line = buffer.line_of(from);
+    let start = buffer.line_start(line);
+    let end = buffer.line_end(line);
+    let mut hits = 0_usize;
+    if forward {
+        for index in (from.saturating_add(1))..end {
+            if buffer.char_at(index) == Some(c) {
+                hits += 1;
+                if hits == count {
+                    return Some((index, if till { index - 1 } else { index }));
+                }
+            }
+        }
+    } else {
+        for index in (start..from).rev() {
+            if buffer.char_at(index) == Some(c) {
+                hits += 1;
+                if hits == count {
+                    return Some((index, if till { index + 1 } else { index }));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Enters the state where `f`, `t`, `F`, or `T` waits for its character.
+fn enter_find(ed: &mut Editor, kind: FindKind, count: usize) {
+    ed.pending = Some(Pending::Find(kind));
+    ed.count = (count > 1).then(|| u32::try_from(count).unwrap_or(u32::MAX));
+}
+
+/// Moves the cursor to the `count`-th occurrence of `c` past it, applying the
+/// till offset. Nothing moves when the search fails.
+fn find_motion(ed: &mut Editor, c: char, kind: FindKind, count: usize) {
+    let (forward, till) = (kind.forward(), kind.till());
+    let found = ed
+        .buffer()
+        .and_then(|buffer| find_occurrence(buffer, c, forward, till, count, buffer.cursor));
+    let Some((pos, target)) = found else {
+        return;
+    };
+    ed.last_find = Some(FindState {
+        c,
+        forward,
+        till,
+        pos,
+    });
+    if let Some(buffer) = ed.buffer_mut() {
+        buffer.cursor = target;
+    }
+    clear_desired(ed);
+}
+
+/// `;` repeats the last `f`-style search, `,` reverses its direction. Repeats
+/// scan past the character the last search matched, not the cursor.
+fn repeat_char_search(ed: &mut Editor, comma: bool, count: usize) {
+    let Some(state) = ed.last_find else {
+        return;
+    };
+    let forward = if comma { !state.forward } else { state.forward };
+    let found = ed
+        .buffer()
+        .and_then(|buffer| find_occurrence(buffer, state.c, forward, state.till, count, state.pos));
+    let Some((pos, target)) = found else {
+        return;
+    };
+    ed.last_find = Some(FindState {
+        c: state.c,
+        forward: state.forward,
+        till: state.till,
+        pos,
+    });
+    if let Some(buffer) = ed.buffer_mut() {
+        buffer.cursor = target;
+    }
+    clear_desired(ed);
+}
+
+/// Runs an `f`-style search for an operator and returns the charwise range it
+/// covers: from the cursor through the matched character, stopping before it
+/// for the till forms. `store_forward` is the direction kept for `;`/`,`
+/// repeats, which differs from the search direction for `,`.
+fn find_operator(
+    ed: &mut Editor,
+    c: char,
+    forward: bool,
+    till: bool,
+    count: usize,
+    from: usize,
+    store_forward: bool,
+) -> Option<(usize, usize)> {
+    let cursor = ed.buffer().map_or(0, |buffer| buffer.cursor);
+    let (pos, _) = {
+        let buffer = ed.buffer()?;
+        find_occurrence(buffer, c, forward, till, count, from)?
+    };
+    ed.last_find = Some(FindState {
+        c,
+        forward: store_forward,
+        till,
+        pos,
+    });
+    if forward {
+        let end = if till { pos } else { pos.saturating_add(1) };
+        Some((cursor.min(end), end))
+    } else {
+        let start = if till { pos.saturating_add(1) } else { pos };
+        Some((start, cursor.saturating_add(1)))
+    }
+}
+
+/// `;` and `,` as operator motions: repeat the last `f`-style search.
+fn repeat_find_operator(ed: &mut Editor, operator: Operator, comma: bool, count: usize) {
+    let Some(state) = ed.last_find else {
+        cancel_operator(ed);
+        return;
+    };
+    let forward = if comma { !state.forward } else { state.forward };
+    match find_operator(
+        ed,
+        state.c,
+        forward,
+        state.till,
+        count,
+        state.pos,
+        state.forward,
+    ) {
+        Some((start, end)) => apply_operator(ed, operator, start, end, false),
+        None => cancel_operator(ed),
+    }
 }
 
 fn delete_chars(ed: &mut Editor, count: usize, backwards: bool) {
