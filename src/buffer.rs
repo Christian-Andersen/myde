@@ -108,6 +108,13 @@ impl Buffer {
         self.rope.len_bytes()
     }
 
+    /// The size of the file after a save. Vim's default (`'fixeol'` on)
+    /// always terminates a non-empty buffer with a newline; an empty
+    /// buffer saves as zero bytes.
+    pub(crate) fn saved_len_bytes(&self) -> usize {
+        self.len_bytes() + usize::from(unterminated_last_line(&self.rope))
+    }
+
     pub(crate) fn line_of(&self, index: usize) -> usize {
         let index = index.min(self.len_chars());
         self.rope
@@ -368,6 +375,9 @@ fn write_atomically(
     for chunk in buffer.rope.chunks() {
         writer.write_all(chunk.as_bytes())?;
     }
+    if unterminated_last_line(&buffer.rope) {
+        writer.write_all(b"\n")?;
+    }
     writer.flush()?;
     let file = writer
         .into_inner()
@@ -377,6 +387,13 @@ fn write_atomically(
         fs::set_permissions(temp, permissions.clone())?;
     }
     fs::rename(temp, target)
+}
+
+/// True when saving the rope must append a final newline: every non-empty
+/// buffer is terminated, and an empty buffer saves as zero bytes.
+fn unterminated_last_line(rope: &Rope) -> bool {
+    let chars = rope.len_chars();
+    chars > 0 && rope.char(chars - 1) != '\n'
 }
 
 fn clean_up(path: &Path) {
@@ -435,6 +452,16 @@ mod tests {
         assert_eq!(buffer.line_text(0), "a");
         assert_eq!(buffer.line_text(1), "b");
         assert_eq!(buffer.line_end(1), 3);
+    }
+
+    #[test]
+    fn saves_terminate_a_nonempty_buffer_with_a_newline() {
+        let buffer = Buffer::from_text("x", "abc", None, config::language_for(None));
+        assert_eq!(buffer.saved_len_bytes(), 4);
+        let buffer = Buffer::from_text("x", "abc\n", None, config::language_for(None));
+        assert_eq!(buffer.saved_len_bytes(), 4);
+        let buffer = Buffer::from_text("x", "", None, config::language_for(None));
+        assert_eq!(buffer.saved_len_bytes(), 0);
     }
 
     #[test]

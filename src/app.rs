@@ -710,7 +710,7 @@ impl Editor {
                 buffer.save(),
                 buffer.name.clone(),
                 buffer.line_count(),
-                buffer.len_bytes(),
+                buffer.saved_len_bytes(),
             )
         });
         match outcome {
@@ -733,7 +733,7 @@ impl Editor {
                 result,
                 buffer.name.clone(),
                 buffer.line_count(),
-                buffer.len_bytes(),
+                buffer.saved_len_bytes(),
             )
         });
         match outcome {
