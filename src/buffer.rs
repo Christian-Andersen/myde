@@ -38,6 +38,9 @@ pub(crate) struct Buffer {
     pub(crate) dirty: bool,
     pub(crate) tabstop: u16,
     pub(crate) language: Language,
+    /// Bumped by every edit, so callers can tell whether a command changed
+    /// anything without diffing the rope.
+    generation: u64,
 }
 
 impl Buffer {
@@ -62,6 +65,7 @@ impl Buffer {
             dirty: false,
             tabstop: language.tabstop,
             language,
+            generation: 0,
         }
     }
 
@@ -142,6 +146,12 @@ impl Buffer {
 
     pub(crate) fn char_at(&self, index: usize) -> Option<char> {
         self.rope.get_char(index)
+    }
+
+    /// Changes monotonically with every edit, including undo and redo.
+    #[must_use]
+    pub(crate) const fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub(crate) fn slice_text(&self, start: usize, end: usize) -> String {
@@ -332,6 +342,7 @@ impl Buffer {
     }
 
     fn record(&mut self, edit: Edit, cursor_after: usize) {
+        self.generation = self.generation.saturating_add(1);
         if let Some(block) = &mut self.open {
             block.edits.push(edit);
             block.cursor_after = cursor_after;

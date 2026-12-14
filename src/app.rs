@@ -9,7 +9,7 @@ use crate::prompt::{Kind, Prompt};
 use crate::render;
 use crate::screen::{Rect, Screen, Size};
 use crate::view::{Leaf, Node, Split};
-use crate::vim::{self, Mode, PendingMark, Registers};
+use crate::vim::{self, Mode, PendingMark, Recording, Registers};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -58,6 +58,12 @@ pub(crate) struct Editor {
     pub(crate) pending_mark: Option<PendingMark>,
     pub(crate) textobj_inner: Option<bool>,
     pub(crate) visual_anchor: Option<usize>,
+    /// Keys of the command in progress, for `.`.
+    pub(crate) recording: Option<Recording>,
+    /// The last command that changed the buffer.
+    pub(crate) last_change: Option<Vec<KeyPress>>,
+    /// True while replaying `last_change`, so the replay is not recorded.
+    pub(crate) replaying: bool,
     pub(crate) marks: BTreeMap<char, usize>,
     /// Where the last mark jump started, the target of the bare quote and
     /// bare grave-accent marks.
@@ -110,6 +116,9 @@ impl Editor {
             pending_mark: None,
             textobj_inner: None,
             visual_anchor: None,
+            recording: None,
+            last_change: None,
+            replaying: false,
             marks: BTreeMap::new(),
             mark_prev: None,
             registers: Registers::default(),
@@ -886,7 +895,12 @@ mod tests {
 
     fn type_keys(editor: &mut Editor, keys: &str) {
         for key in keys.chars() {
-            press(editor, KeyPress::new(Key::Char(key), Mods::NONE));
+            let key = if key == '\u{1b}' {
+                Key::Esc
+            } else {
+                Key::Char(key)
+            };
+            press(editor, KeyPress::new(key, Mods::NONE));
         }
     }
 
@@ -915,6 +929,56 @@ mod tests {
         let mut editor = editor_with("  indented\n");
         type_keys(&mut editor, "$ma0'ax");
         assert_eq!(text_of(&editor), "  ndented\n");
+    }
+
+    #[test]
+    fn dot_repeats_a_deletion() {
+        let mut editor = editor_with("abcd\n");
+        type_keys(&mut editor, "x.");
+        assert_eq!(text_of(&editor), "cd\n");
+    }
+
+    #[test]
+    fn dot_repeats_a_counted_deletion() {
+        let mut editor = editor_with("abcdef\n");
+        type_keys(&mut editor, "2x.");
+        assert_eq!(text_of(&editor), "ef\n");
+    }
+
+    #[test]
+    fn dot_repeats_linewise_delete() {
+        let mut editor = editor_with("a\nb\nc\n");
+        type_keys(&mut editor, "dd.");
+        assert_eq!(text_of(&editor), "c\n");
+    }
+
+    #[test]
+    fn dot_repeats_an_insertion() {
+        let mut editor = editor_with("x\n");
+        type_keys(&mut editor, "iab\x1b.");
+        assert_eq!(text_of(&editor), "aabbx\n");
+    }
+
+    #[test]
+    fn dot_repeats_a_change_to_insert() {
+        let mut editor = editor_with("abc\n");
+        type_keys(&mut editor, "ccZ\x1b.");
+        assert_eq!(text_of(&editor), "Z\n");
+    }
+
+    #[test]
+    fn dot_without_a_change_reports() {
+        let mut editor = editor_with("abc\n");
+        type_keys(&mut editor, ".");
+        assert_eq!(text_of(&editor), "abc\n");
+        assert!(editor.message.as_ref().is_some_and(|(_text, error)| *error));
+    }
+
+    #[test]
+    fn motions_do_not_replace_the_repeat() {
+        let mut editor = editor_with("abcd\n");
+        type_keys(&mut editor, "xll.");
+        assert_eq!(text_of(&editor), "bc\n");
     }
 
     #[test]

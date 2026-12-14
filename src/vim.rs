@@ -86,6 +86,23 @@ impl Registers {
     }
 }
 
+/// Keys collected for the command currently in progress, used by `.`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Recording {
+    pub(crate) keys: Vec<KeyPress>,
+    /// Buffer generation when the command started; a change commits it.
+    pub(crate) generation: u64,
+}
+
+impl Recording {
+    const fn new(generation: u64) -> Self {
+        Self {
+            keys: Vec::new(),
+            generation,
+        }
+    }
+}
+
 /// What `m`, `'`, and the grave accent are waiting for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingMark {
@@ -127,14 +144,92 @@ enum Class {
     Punct,
 }
 
-/// Dispatches one key according to the current mode.
+/// Dispatches one key according to the current mode, recording commands so
+/// `.` can repeat them.
 pub(crate) fn handle(ed: &mut Editor, key: KeyPress) {
+    if ed.replaying {
+        dispatch(ed, key);
+        return;
+    }
+    if key.key == Key::Char('.') && ed.mode == Mode::Normal {
+        repeat_last(ed);
+        return;
+    }
+    let generation = ed.buffer().map_or(0, Buffer::generation);
+    let mut record = ed
+        .recording
+        .take()
+        .unwrap_or_else(|| Recording::new(generation));
+    record.keys.push(key);
+    dispatch(ed, key);
+    if !command_finished(ed) {
+        ed.recording = Some(record);
+        return;
+    }
+    ed.recording = None;
+    let changed = ed
+        .buffer()
+        .is_some_and(|buffer| buffer.generation() != record.generation);
+    if changed && repeatable(&record) {
+        ed.last_change = Some(record.keys);
+    }
+}
+
+fn dispatch(ed: &mut Editor, key: KeyPress) {
     match ed.mode {
         Mode::Normal => handle_normal(ed, key),
         Mode::Insert | Mode::Replace => handle_insert(ed, key),
         Mode::VisualChar | Mode::VisualLine => handle_visual(ed, key),
         Mode::Operator(operator) => handle_operator(ed, operator, key),
     }
+}
+
+/// True when no pending state survives, so the command is over.
+fn command_finished(ed: &Editor) -> bool {
+    ed.mode == Mode::Normal
+        && ed.count.is_none()
+        && ed.pending_register.is_none()
+        && ed.pending_mark.is_none()
+        && !ed.pending_g
+        && !ed.pending_window
+        && ed.pending_shift.is_none()
+        && ed.textobj_inner.is_none()
+}
+
+/// Undo and redo are not changes worth repeating.
+fn repeatable(record: &Recording) -> bool {
+    let Some(first) = record.keys.first() else {
+        return false;
+    };
+    !(first.key == Key::Char('u')
+        || (first.key == Key::Char('r') && first.mods.contains(Mods::CTRL)))
+}
+
+/// Replays the last change: `.` in vim.
+fn repeat_last(ed: &mut Editor) {
+    let Some(sequence) = ed.last_change.clone() else {
+        ed.message_error("E785: there is nothing to repeat");
+        return;
+    };
+    reset_pending(ed);
+    ed.replaying = true;
+    for key in sequence {
+        dispatch(ed, key);
+    }
+    ed.replaying = false;
+}
+
+const fn reset_pending(ed: &mut Editor) {
+    ed.mode = Mode::Normal;
+    ed.count = None;
+    ed.register = None;
+    ed.pending_register = None;
+    ed.pending_mark = None;
+    ed.pending_g = false;
+    ed.pending_window = false;
+    ed.pending_shift = None;
+    ed.textobj_inner = None;
+    ed.visual_anchor = None;
 }
 
 #[expect(
