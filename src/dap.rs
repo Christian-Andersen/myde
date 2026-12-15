@@ -25,6 +25,8 @@ pub(crate) enum DapIncoming {
         command: String,
         /// The error text when `success` is false.
         message: Option<String>,
+        /// The reply payload (`stackFrames`, `variables`, ...).
+        body: Value,
     },
     /// An event from the adapter (`initialized`, `stopped`, `output`, ...).
     Event {
@@ -192,6 +194,7 @@ fn classify(message: &Value) -> Option<DapIncoming> {
                 .get("message")
                 .and_then(Value::as_str)
                 .map(String::from),
+            body: message.get("body").cloned().unwrap_or(Value::Null),
         }),
         Some("event") => Some(DapIncoming::Event {
             event: message
@@ -220,8 +223,10 @@ mod tests {
             Some(DapIncoming::Response {
                 success: true,
                 command,
+                body,
                 ..
             }) if command == "launch"
+                && body.get("allThreadsContinued").and_then(Value::as_bool) == Some(true)
         ));
     }
 

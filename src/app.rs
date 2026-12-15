@@ -103,6 +103,10 @@ struct DapSession {
     source: usize,
     /// Its canonical path, as the adapter knows the file.
     path: PathBuf,
+    /// The thread stopped at a breakpoint or step; `None` while running.
+    thread: Option<i64>,
+    /// True while a `:vars` round trip (stackTrace → variables) is in flight.
+    vars_pending: bool,
 }
 
 /// The open symbol picker (`:symbols`): a filterable list of the buffer's
@@ -1044,6 +1048,8 @@ impl Editor {
             output_pane,
             source: buffer_idx,
             path: path.clone(),
+            thread: None,
+            vars_pending: false,
         };
         // debugpy starts the debuggee on `launch` but holds it until
         // `configurationDone`; the `initialized` event (sent after launch)
@@ -1092,7 +1098,7 @@ impl Editor {
                 command,
                 success,
                 message,
-                ..
+                body,
             } => {
                 if command == "disconnect" {
                     // The adapter confirmed: the session is over, and
@@ -1102,10 +1108,19 @@ impl Editor {
                     return;
                 }
                 if !success {
+                    if let Some(session) = self.dap.as_mut() {
+                        session.vars_pending = false;
+                    }
                     self.message_error(format!(
                         "debug: {command} failed: {}",
                         message.unwrap_or_default()
                     ));
+                    return;
+                }
+                match command.as_str() {
+                    "stackTrace" => self.dap_stack_traced(&body),
+                    "variables" => self.dap_variables(&body),
+                    _ => {}
                 }
             }
             crate::dap::DapIncoming::Event { event, body } => match event.as_str() {
@@ -1126,7 +1141,25 @@ impl Editor {
                         .get("reason")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or_default();
+                    let thread = body.get("threadId").and_then(serde_json::Value::as_i64);
+                    if let Some(session) = self.dap.as_mut() {
+                        session.thread = thread;
+                        // The top frame of the stopped thread moves the
+                        // cursor to the stop (and feeds `:vars`).
+                        if let Some(thread) = thread {
+                            session
+                                .client
+                                .request("stackTrace", &serde_json::json!({"threadId": thread}));
+                        }
+                    }
                     self.message_info(format!("debug: stopped ({reason})"));
+                }
+                "continued" => {
+                    // The debuggee is running again; stepping requests
+                    // need a stopped thread.
+                    if let Some(session) = self.dap.as_mut() {
+                        session.thread = None;
+                    }
                 }
                 "exited" => {
                     let code = body
@@ -1145,6 +1178,130 @@ impl Editor {
                 self.dap = None;
             }
         }
+    }
+
+    /// The `stackTrace` reply: the top frame drives `:vars` when one is in
+    /// flight; otherwise it moves the source cursor to the stopped line.
+    fn dap_stack_traced(&mut self, body: &serde_json::Value) {
+        let Some(frame) = body
+            .get("stackFrames")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|frames| frames.first())
+        else {
+            if let Some(session) = self.dap.as_mut() {
+                session.vars_pending = false;
+            }
+            return;
+        };
+        let pending = self
+            .dap
+            .as_ref()
+            .is_some_and(|session| session.vars_pending);
+        if pending {
+            let reference = frame.get("id").and_then(serde_json::Value::as_i64);
+            if let (Some(session), Some(reference)) = (self.dap.as_mut(), reference) {
+                session.client.request(
+                    "variables",
+                    &serde_json::json!({"variablesReference": reference}),
+                );
+            }
+            return;
+        }
+        if let Some(line) = frame.get("line").and_then(serde_json::Value::as_i64) {
+            self.dap_jump_to_line(line);
+        }
+    }
+
+    /// The `variables` reply: the stopped frame's top-level variables, one
+    /// `name = value` line each, as a list buffer.
+    fn dap_variables(&mut self, body: &serde_json::Value) {
+        let Some(session) = self.dap.as_mut() else {
+            return;
+        };
+        if !session.vars_pending {
+            return;
+        }
+        session.vars_pending = false;
+        let Some(vars) = body.get("variables").and_then(serde_json::Value::as_array) else {
+            return;
+        };
+        let mut text = String::new();
+        for var in vars {
+            let name = var
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let value = var
+                .get("value")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            // One variable per line, like the other list buffers: keep the
+            // first line of a multiline value.
+            let first = value.lines().next().unwrap_or_default();
+            // Writing to a String never fails.
+            #[expect(clippy::let_underscore_must_use, reason = "String writes cannot fail")]
+            let _ = writeln!(text, "{name} = {first}");
+        }
+        let count = vars.len();
+        self.show_list(
+            "variables",
+            &text,
+            Vec::new(),
+            format!("debug: {count} variables"),
+        );
+    }
+
+    /// Moves the source cursor to a stopped frame's line (DAP lines are
+    /// 1-based) and scrolls it into view.
+    fn dap_jump_to_line(&mut self, line: i64) {
+        let Some(source) = self.dap.as_ref().map(|session| session.source) else {
+            return;
+        };
+        if line < 1 {
+            return;
+        }
+        if let Some(buffer) = self.buffers.get_mut(source) {
+            let last = buffer.line_count().saturating_sub(1);
+            let target = usize::try_from(line - 1).unwrap_or(usize::MAX).min(last);
+            buffer.cursor = buffer.line_start(target);
+        }
+        self.ensure_visible();
+    }
+
+    /// `:cont`/`:over`/`:in`/`:out`: continue or step the stopped debuggee.
+    fn dap_step(&mut self, command: &str) {
+        let Some(session) = self.dap.as_mut() else {
+            self.message_error("debug: no session");
+            return;
+        };
+        let Some(thread) = session.thread else {
+            self.message_error("debug: not stopped");
+            return;
+        };
+        session
+            .client
+            .request(command, &serde_json::json!({"threadId": thread}));
+    }
+
+    /// `:vars`: the top-level variables of the stopped frame. The round
+    /// trip is `stackTrace` (for the frame) then `variables`, both async;
+    /// a second `:vars` while one is in flight is ignored.
+    fn dap_vars(&mut self) {
+        let Some(session) = self.dap.as_mut() else {
+            self.message_error("debug: no session");
+            return;
+        };
+        if session.vars_pending {
+            return;
+        }
+        let Some(thread) = session.thread else {
+            self.message_error("debug: not stopped");
+            return;
+        };
+        session.vars_pending = true;
+        session
+            .client
+            .request("stackTrace", &serde_json::json!({"threadId": thread}));
     }
 
     /// Appends a program `output` event's text to the `[debug]` buffer.
@@ -1646,6 +1803,11 @@ impl Editor {
             "git" => self.run_git(tail),
             "task" => self.run_task(tail),
             "debug" => self.run_debug(tail),
+            "cont" | "continue" => self.dap_step("continue"),
+            "over" | "next" => self.dap_step("next"),
+            "in" | "stepin" => self.dap_step("stepIn"),
+            "out" | "stepout" => self.dap_step("stepOut"),
+            "vars" | "variables" => self.dap_vars(),
             "set" => self.apply_set(&arguments),
             "cd" => match arguments.first() {
                 Some(path) => match std::env::set_current_dir(path) {
