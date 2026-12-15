@@ -529,10 +529,10 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
             ed.count = Some(u32::try_from(count).unwrap_or(u32::MAX));
         }
         Key::Enter => {
-            // In the search results buffer Enter jumps to the hit on the
-            // line (quickfix convention); elsewhere it is the usual vim
-            // down-and-first-non-blank.
-            if !ed.jump_from_search_results() {
+            // In a list buffer (`:grep` results, `:git` status) Enter jumps
+            // to the target on the line (quickfix convention); elsewhere it
+            // is the usual vim down-and-first-non-blank.
+            if !ed.jump_from_list() {
                 move_by(ed, Motion::Down, count);
                 move_by(ed, Motion::LineFirst, 1);
             }

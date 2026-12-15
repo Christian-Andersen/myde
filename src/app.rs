@@ -72,12 +72,21 @@ struct HintRequest {
     buffer_idx: usize,
 }
 
-/// The visible project search: the buffer holding the results and one hit
-/// per line, so Enter on a line can jump to its file position.
+/// A buffer whose lines are jump targets — `:grep` results and `:git` status
+/// both work this way, so Enter on a line jumps to its file position.
 #[derive(Debug)]
-struct SearchResults {
+struct ListBuffer {
     buffer_idx: usize,
-    hits: Vec<crate::search::SearchHit>,
+    /// One target per buffer line, in line order.
+    targets: Vec<LineTarget>,
+}
+
+/// Where one line of a list buffer jumps to.
+#[derive(Clone, Debug)]
+struct LineTarget {
+    path: PathBuf,
+    line: usize,
+    col16: usize,
 }
 
 /// The open symbol picker (`:symbols`): a filterable list of the buffer's
@@ -141,8 +150,9 @@ pub(crate) struct Editor {
     lsp_hint_pending: Option<HintRequest>,
     /// The in-flight project search's report channel, pumped by the loop.
     search_rx: Option<std::sync::mpsc::Receiver<crate::search::SearchReport>>,
-    /// The visible search results: the buffer holding them and their hits.
-    search_results: Option<SearchResults>,
+    /// The active list buffer (`:grep` results, `:git` status): the buffer
+    /// holding it and one jump target per line.
+    list: Option<ListBuffer>,
     /// The visible completion popup, once its items have arrived.
     pub(crate) completion: Option<Completion>,
     /// The open symbol picker, once `:symbols` has its reply.
@@ -209,7 +219,7 @@ impl Editor {
             lsp_pending: None,
             lsp_hint_pending: None,
             search_rx: None,
-            search_results: None,
+            list: None,
             completion: None,
             symbol_picker: None,
             root: Some(Node::leaf(Leaf {
@@ -788,14 +798,12 @@ impl Editor {
             return;
         };
         self.search_rx = None;
-        self.show_search_results(report);
+        self.show_search_results(&report);
     }
 
     /// Builds the results buffer for a finished search — one `path:line:col`
-    /// line per hit — and shows it in the active pane, like `:e`. A terminal
-    /// pane keeps its shell and the results open in their own horizontal
-    /// split, quickfix-style.
-    fn show_search_results(&mut self, report: crate::search::SearchReport) {
+    /// line per hit — and shows it as the active list buffer.
+    fn show_search_results(&mut self, report: &crate::search::SearchReport) {
         let count = report.hits.len();
         if count == 0 {
             self.message_info(format!("grep: no matches for {}", report.pattern));
@@ -803,6 +811,7 @@ impl Editor {
         }
         let truncated = report.truncated;
         let mut text = String::new();
+        let mut targets = Vec::new();
         for hit in &report.hits {
             let shown = hit.path.strip_prefix(&report.root).unwrap_or(&hit.path);
             let col = crate::lsp::utf16_col_to_char(&hit.text, hit.col16);
@@ -816,26 +825,81 @@ impl Editor {
                 col + 1,
                 hit.text
             );
+            targets.push(LineTarget {
+                path: hit.path.clone(),
+                line: hit.line,
+                col16: hit.col16,
+            });
         }
+        let suffix = if truncated { " (truncated)" } else { "" };
+        self.show_list(
+            "grep",
+            &text,
+            targets,
+            format!("grep: {count} matches{suffix}"),
+        );
+    }
+
+    /// `:git`: shows the porcelain status of the repository containing the
+    /// cwd as a list buffer; Enter on a line opens the file it names.
+    fn show_git_status(&mut self) {
+        let root = match std::env::current_dir() {
+            Ok(root) => root,
+            Err(error) => {
+                self.message_error(format!("git: {error}"));
+                return;
+            }
+        };
+        let entries = match crate::git::status(&root) {
+            Ok(entries) => entries,
+            Err(message) => {
+                self.message_error(message);
+                return;
+            }
+        };
+        if entries.is_empty() {
+            self.message_info("git: no changes");
+            return;
+        }
+        let mut text = String::new();
+        let mut targets = Vec::new();
+        for entry in &entries {
+            // Writing to a String never fails.
+            #[expect(clippy::let_underscore_must_use, reason = "String writes cannot fail")]
+            let _ = writeln!(text, "{}", entry.line);
+            targets.push(LineTarget {
+                path: entry.path.clone(),
+                line: 0,
+                col16: 0,
+            });
+        }
+        let count = entries.len();
+        self.show_list("git", &text, targets, format!("git: {count} changes"));
+    }
+
+    /// Creates a list buffer from `text` with one jump target per line,
+    /// records it as the active list, and shows it in the active pane. A
+    /// terminal pane keeps its shell and the list opens in its own
+    /// horizontal split, quickfix-style.
+    fn show_list(&mut self, name: &str, text: &str, targets: Vec<LineTarget>, message: String) {
         let buffer_idx = {
-            let buffer = Buffer::from_text("grep", &text, None, config::language_for(None));
+            let buffer = Buffer::from_text(name, text, None, config::language_for(None));
             self.buffers.push(buffer);
             self.buffers.len().saturating_sub(1)
         };
+        self.list = Some(ListBuffer {
+            buffer_idx,
+            targets,
+        });
         let pane = self.active;
         let is_terminal = self
             .root
             .as_ref()
             .and_then(|root| root.find(pane))
             .is_some_and(|leaf| leaf.terminal.is_some());
-        self.search_results = Some(SearchResults {
-            buffer_idx,
-            hits: report.hits,
-        });
-        let suffix = if truncated { " (truncated)" } else { "" };
-        self.message_info(format!("grep: {count} matches{suffix}"));
+        self.message_info(message);
         if is_terminal {
-            // A terminal pane keeps its shell; the results open beside it.
+            // A terminal pane keeps its shell; the list opens beside it.
             self.split_active(Split::Rows, Some(buffer_idx));
         } else if let Some(leaf) = self.root.as_mut().and_then(|root| root.find_mut(pane)) {
             leaf.buffer = buffer_idx;
@@ -1038,6 +1102,7 @@ impl Editor {
             "term" | "terminal" => self.spawn_terminal(),
             "symbols" | "sym" => self.request_symbols(),
             "grep" => self.start_grep(tail),
+            "git" => self.show_git_status(),
             "set" => self.apply_set(&arguments),
             "cd" => match arguments.first() {
                 Some(path) => match std::env::set_current_dir(path) {
@@ -1348,6 +1413,7 @@ impl Editor {
             Command::NextPane => self.next_pane(),
             Command::Palette => self.start_prompt(Kind::Palette),
             Command::Symbols => self.request_symbols(),
+            Command::Git => self.show_git_status(),
             Command::About => {
                 let message = format!(
                     "myde {} — {} buffer(s), {} pane(s), single process",
@@ -1874,30 +1940,31 @@ impl Editor {
         self.message_info(format!("searching for {pattern}..."));
     }
 
-    /// When the active buffer is the search results, jumps to the hit on the
-    /// cursor's line. Returns true when it consumed the key.
-    pub(crate) fn jump_from_search_results(&mut self) -> bool {
-        let Some(results) = self.search_results.as_ref() else {
+    /// When the active buffer is a list buffer (`:grep` results, `:git`
+    /// status), jumps to the target on the cursor's line. Returns true when
+    /// it consumed the key.
+    pub(crate) fn jump_from_list(&mut self) -> bool {
+        let Some(list) = self.list.as_ref() else {
             return false;
         };
         let Some(leaf) = self.leaf() else {
             return false;
         };
-        if leaf.buffer != results.buffer_idx {
+        if leaf.buffer != list.buffer_idx {
             return false;
         }
-        let Some(buffer) = self.buffers.get(results.buffer_idx) else {
+        let Some(buffer) = self.buffers.get(list.buffer_idx) else {
             return false;
         };
         let line = buffer.line_of(buffer.cursor);
-        // Clone the hit so the borrow ends before the jump mutates the
+        // Clone the target so the borrow ends before the jump mutates the
         // editor.
-        let Some(hit) = results.hits.get(line).cloned() else {
+        let Some(target) = list.targets.get(line).cloned() else {
             return false;
         };
-        let uri = crate::lsp::path_to_uri(&hit.path);
+        let uri = crate::lsp::path_to_uri(&target.path);
         let pane = self.active;
-        self.jump_to_location(pane, &uri, hit.line, hit.col16, 1);
+        self.jump_to_location(pane, &uri, target.line, target.col16, 1);
         true
     }
 

@@ -7,6 +7,11 @@ publish = false
 [dependencies]
 compact_str = "0.10"
 crossterm = "0.29"
+gix = { version = "0.91", default-features = false, features = [
+    "status",
+    "blame",
+    "sha1",
+] }
 ignore = "0.4.35"
 portable-pty = "0.9.0"
 ropey = "1.6"

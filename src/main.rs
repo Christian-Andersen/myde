@@ -5,6 +5,7 @@ mod backend;
 mod buffer;
 mod command;
 mod config;
+mod git;
 mod key;
 mod layout;
 mod lsp;

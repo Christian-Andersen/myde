@@ -13,6 +13,7 @@ pub(crate) enum Command {
     NextPane,
     Palette,
     Symbols,
+    Git,
     About,
 }
 
@@ -28,6 +29,7 @@ impl Command {
         Self::NextPane,
         Self::Palette,
         Self::Symbols,
+        Self::Git,
         Self::About,
     ];
 
@@ -43,6 +45,7 @@ impl Command {
             Self::NextPane => "next-pane",
             Self::Palette => "palette",
             Self::Symbols => "symbols",
+            Self::Git => "git",
             Self::About => "about",
         }
     }
@@ -59,6 +62,7 @@ impl Command {
             Self::NextPane => "Focus the next pane",
             Self::Palette => "Run a command by name",
             Self::Symbols => "List the symbols of the current file",
+            Self::Git => "Show the git status of the repository",
             Self::About => "Show the build and configuration summary",
         }
     }
