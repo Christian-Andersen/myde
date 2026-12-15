@@ -841,7 +841,8 @@ impl Editor {
     }
 
     /// `:git` and its subcommands: status is the default, `diff [path]`
-    /// shows the unified diff of the unstaged changes.
+    /// shows the unified diff of the unstaged changes, `blame <path>` the
+    /// per-line attribution of a worktree file.
     fn run_git(&mut self, tail: &str) {
         let tail = tail.trim();
         let (command, rest) = tail
@@ -855,6 +856,14 @@ impl Editor {
                     self.show_git_diff(None);
                 } else {
                     self.show_git_diff(Some(Path::new(path)));
+                }
+            }
+            "blame" => {
+                let path = rest.trim();
+                if path.is_empty() {
+                    self.message_error("git blame: a path is required");
+                } else {
+                    self.show_git_blame(Path::new(path));
                 }
             }
             other => self.message_error(format!("git: unknown subcommand: {other}")),
@@ -930,6 +939,49 @@ impl Editor {
             &text,
             Vec::new(),
             format!("git diff: {count} files changed"),
+        );
+    }
+
+    /// `:git blame <path>`: the per-line attribution of a worktree file
+    /// against HEAD, like `git blame`. Each rendered line jumps to the
+    /// corresponding line of the file.
+    fn show_git_blame(&mut self, path: &Path) {
+        let root = match std::env::current_dir() {
+            Ok(root) => root,
+            Err(error) => {
+                self.message_error(format!("git: {error}"));
+                return;
+            }
+        };
+        let output = match crate::git::blame(&root, path) {
+            Ok(output) => output,
+            Err(message) => {
+                self.message_error(message);
+                return;
+            }
+        };
+        if output.lines.is_empty() {
+            self.message_info("git blame: the file is empty");
+            return;
+        }
+        let mut text = String::new();
+        let mut targets = Vec::new();
+        for (index, line) in output.lines.iter().enumerate() {
+            // Writing to a String never fails.
+            #[expect(clippy::let_underscore_must_use, reason = "String writes cannot fail")]
+            let _ = writeln!(text, "{line}");
+            targets.push(LineTarget {
+                path: output.path.clone(),
+                line: index,
+                col16: 0,
+            });
+        }
+        let count = output.lines.len();
+        self.show_list(
+            "git-blame",
+            &text,
+            targets,
+            format!("git blame: {count} lines"),
         );
     }
 

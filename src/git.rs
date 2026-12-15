@@ -1,9 +1,11 @@
-//! Read-only git integration via gix: porcelain status and unified diff.
+//! Read-only git integration via gix: porcelain status, unified diff, blame.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
+use gix::blame::Start;
 use gix::bstr::BStr;
 use gix::diff::blob::unified_diff::{ConsumeHunk, ContextSize, DiffLineKind, HunkHeader};
 use gix::diff::blob::{Algorithm, InternedInput, UnifiedDiff, diff_with_slider_heuristics};
@@ -18,7 +20,17 @@ pub(crate) struct GitEntry {
     pub(crate) line: String,
 }
 
-/// The repository state both commands build on, resolved once.
+/// The blame of one file: the resolved absolute path (for jump targets)
+/// and one rendered line per line of the worktree file.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BlameOutput {
+    /// Absolute path of the blamed file.
+    pub(crate) path: PathBuf,
+    /// One `attribution  content` line per file line.
+    pub(crate) lines: Vec<String>,
+}
+
+/// The repository state every command builds on, resolved once.
 struct Snapshot {
     repo: gix::Repository,
     /// Absolute worktree root.
@@ -53,36 +65,7 @@ pub(crate) fn diff(root: &Path, path: Option<&Path>) -> Result<Vec<String>, Stri
     let snap = snapshot(root)?;
     let wanted: Option<PathBuf> = match path {
         None => None,
-        Some(requested) => {
-            let joined = if requested.is_absolute() {
-                requested.to_path_buf()
-            } else {
-                root.join(requested)
-            };
-            // Resolve `..` lexically so the path matches the map's keys;
-            // symlinks are not chased.
-            let mut absolute = PathBuf::new();
-            for component in joined.components() {
-                match component {
-                    std::path::Component::ParentDir => {
-                        absolute.pop();
-                    }
-                    std::path::Component::Prefix(_)
-                    | std::path::Component::RootDir
-                    | std::path::Component::CurDir
-                    | std::path::Component::Normal(_) => {
-                        absolute.push(component.as_os_str());
-                    }
-                }
-            }
-            if !absolute.starts_with(&snap.workdir) {
-                return Err(format!(
-                    "git: {} is outside the repository",
-                    requested.display()
-                ));
-            }
-            Some(absolute)
-        }
+        Some(requested) => Some(resolve_path(root, &snap.workdir, requested)?),
     };
     let index = snap
         .repo
@@ -100,6 +83,146 @@ pub(crate) fn diff(root: &Path, path: Option<&Path>) -> Result<Vec<String>, Stri
         push_diff(&snap, &index, file, &mut files)?;
     }
     Ok(files)
+}
+
+/// The blame of `path` (relative to `root`): like `git blame`, the worktree
+/// contents are blamed against HEAD, so lines without a committed version
+/// carry the not-committed marker. `Err` carries a user-ready message.
+pub(crate) fn blame(root: &Path, path: &Path) -> Result<BlameOutput, String> {
+    let snap = snapshot(root)?;
+    let file = resolve_path(root, &snap.workdir, path)?;
+    let contents =
+        std::fs::read(&file).map_err(|error| format!("git: {}: {error}", file.display()))?;
+    let head = snap
+        .repo
+        .head_id()
+        // The only realistic failure is an unborn HEAD; the gix error
+        // adds nothing a user can act on.
+        .map_err(|_error| "git: the repository has no commits".to_owned())?;
+    let rela = file.strip_prefix(&snap.workdir).unwrap_or(&file);
+    let file_bstr = gix::path::into_bstr(rela).map_err(|error| format!("git: {error}"))?;
+    let cache = snap
+        .repo
+        .commit_graph_if_enabled()
+        .map_err(|error| format!("git: {error}"))?;
+    let mut resource_cache = snap
+        .repo
+        .diff_resource_cache_for_tree_diff()
+        .map_err(|error| format!("git: {error}"))?;
+    let outcome = gix::blame::file(
+        &snap.repo,
+        Start::Contents {
+            first_suspect: head.detach(),
+            contents: Cow::Borrowed(&contents),
+        },
+        cache,
+        &mut resource_cache,
+        &file_bstr,
+        gix::blame::Options::default(),
+    )
+    .map_err(|error| format!("git: {error}"))?;
+    Ok(render_blame(&snap, &file, &outcome))
+}
+
+/// Resolves a user-given path against `root` (the cwd), rejecting anything
+/// outside the worktree. `..` is resolved lexically so the path matches the
+/// snapshot's keys; symlinks are not chased.
+fn resolve_path(root: &Path, workdir: &Path, requested: &Path) -> Result<PathBuf, String> {
+    let joined = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    let mut absolute = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                absolute.pop();
+            }
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::CurDir
+            | std::path::Component::Normal(_) => {
+                absolute.push(component.as_os_str());
+            }
+        }
+    }
+    if !absolute.starts_with(workdir) {
+        return Err(format!(
+            "git: {} is outside the repository",
+            requested.display()
+        ));
+    }
+    Ok(absolute)
+}
+
+/// Renders the blame outcome into one line per file line: the attribution
+/// (short hash, author, date) followed by the file's content. Each commit
+/// is decoded at most once.
+fn render_blame(snap: &Snapshot, file: &Path, outcome: &gix::blame::Outcome) -> BlameOutput {
+    if outcome.blob.is_empty() {
+        // An empty file has no lines to attribute, like git.
+        return BlameOutput {
+            path: file.to_path_buf(),
+            lines: Vec::new(),
+        };
+    }
+    let mut authors: HashMap<gix::ObjectId, String> = HashMap::new();
+    let blob = String::from_utf8_lossy(&outcome.blob);
+    let mut content: Vec<&str> = blob.split('\n').collect();
+    if blob.ends_with('\n') {
+        content.pop();
+    }
+    let mut entries = outcome.entries.iter().peekable();
+    let mut lines = Vec::with_capacity(content.len());
+    for (index, line) in content.iter().enumerate() {
+        // Entries are sequential and cover every line; advance past the
+        // ones that ended before this line.
+        while let Some(entry) = entries.peek() {
+            let end = u64::from(entry.start_in_blamed_file) + u64::from(entry.len.get());
+            if index < usize::try_from(end).unwrap_or(usize::MAX) {
+                break;
+            }
+            entries.next();
+        }
+        let attribution = match entries.peek() {
+            Some(entry) if entry.commit_id.is_null() => "00000000 Not Committed Yet".to_owned(),
+            Some(entry) => {
+                let id = entry.commit_id;
+                authors
+                    .entry(id)
+                    .or_insert_with(|| commit_attribution(&snap.repo, id))
+                    .clone()
+            }
+            // Defensive: entries cover every line of the file.
+            None => String::new(),
+        };
+        lines.push(format!("{attribution}  {line}"));
+    }
+    BlameOutput {
+        path: file.to_path_buf(),
+        lines,
+    }
+}
+
+/// The `short-hash author date` attribution prefix for one blamed commit;
+/// on any decode failure it degrades to the bare short hash.
+fn commit_attribution(repo: &gix::Repository, id: gix::ObjectId) -> String {
+    let short = id.to_hex_with_len(8).to_string();
+    let Ok(commit) = repo.find_commit(id) else {
+        return short;
+    };
+    let Ok(signature) = commit.author() else {
+        return short;
+    };
+    let name = String::from_utf8_lossy(signature.name);
+    // git blame's date form: `2026-12-15 10:23:45 +1100`; on any
+    // conversion failure, the raw unix seconds.
+    let date = signature.time().map_or_else(
+        |_| signature.time.to_owned(),
+        |time| time.format_or_unix(gix::date::time::format::ISO8601),
+    );
+    format!("{short} {name:<20} {date}")
 }
 
 /// Discovers the repository and collects the status of every changed path.
@@ -448,6 +571,100 @@ mod tests {
         // A path outside the repository is an error.
         let result = diff(&root, Some(Path::new("../outside.txt")));
         assert!(result.is_err());
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    /// Commits with a fixed identity, for the blame tests below.
+    fn commit(root: &Path, message: &str) {
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                message,
+            ],
+        );
+    }
+
+    #[test]
+    fn blame_attributes_lines_to_commits() {
+        let root = fixture("blame");
+        assert!(std::fs::write(root.join("b.txt"), "one\ntwo\n").is_ok());
+        git(&root, &["add", "b.txt"]);
+        commit(&root, "init");
+        // The worktree changes line two and adds line three: both are
+        // uncommitted, while line one still belongs to the init commit.
+        assert!(std::fs::write(root.join("b.txt"), "one\nTWO\nthree\n").is_ok());
+
+        let result = blame(&root, Path::new("b.txt"));
+        assert!(result.is_ok(), "blame failed: {:?}", result.as_ref().err());
+        let output = result.unwrap_or_default();
+        assert_eq!(output.lines.len(), 3);
+        let first = output.lines.first().cloned().unwrap_or_default();
+        let second = output.lines.get(1).cloned().unwrap_or_default();
+        let third = output.lines.get(2).cloned().unwrap_or_default();
+        assert!(first.contains("test"), "{first}");
+        assert!(first.ends_with("one"), "{first}");
+        assert!(second.contains("Not Committed Yet"), "{second}");
+        assert!(third.contains("Not Committed Yet"), "{third}");
+
+        // The committed line carries HEAD's short hash.
+        let head = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-parse", "--short=8", "HEAD"])
+            .output();
+        if let Ok(head) = head {
+            let short = String::from_utf8_lossy(&head.stdout).trim().to_owned();
+            assert!(first.contains(&short), "{first} vs {short}");
+        }
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn blame_file_without_head_version() {
+        let root = fixture("blame-untracked");
+        // The repository has one empty commit; b.txt exists only in the
+        // worktree, so every line is uncommitted.
+        assert!(std::fs::write(root.join("b.txt"), "fresh\n").is_ok());
+        let result = blame(&root, Path::new("b.txt"));
+        assert!(result.is_ok(), "blame failed: {:?}", result.as_ref().err());
+        let output = result.unwrap_or_default();
+        assert_eq!(output.lines.len(), 1);
+        let line = output.lines.first().cloned().unwrap_or_default();
+        assert!(line.contains("Not Committed Yet"), "{line}");
+        assert!(line.ends_with("fresh"), "{line}");
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn blame_without_commits_errors() {
+        let root =
+            std::env::temp_dir().join(format!("myde-git-test-{}-blame-empty", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        assert!(std::fs::create_dir_all(&root).is_ok());
+        git(&root, &["init", "-q"]);
+        assert!(std::fs::write(root.join("b.txt"), "x\n").is_ok());
+        let result = blame(&root, Path::new("b.txt"));
+        assert!(result.is_err());
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn blame_empty_file_has_no_lines() {
+        let root = fixture("blame-empty-file");
+        // The file is tracked but empty: no lines to attribute.
+        assert!(std::fs::write(root.join("b.txt"), "").is_ok());
+        git(&root, &["add", "b.txt"]);
+        commit(&root, "empty");
+        let result = blame(&root, Path::new("b.txt"));
+        assert!(result.is_ok(), "blame failed: {:?}", result.as_ref().err());
+        let output = result.unwrap_or_default();
+        assert!(output.lines.is_empty(), "{:?}", output.lines);
         drop(std::fs::remove_dir_all(&root));
     }
 }
