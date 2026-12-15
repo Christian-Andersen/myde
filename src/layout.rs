@@ -90,6 +90,28 @@ pub(crate) fn row_of(
     )
 }
 
+/// Total display width of the inlay hints drawn before the cursor: hints on
+/// `line` at or after `row_start` (the cursor's visual row's first char) and
+/// at or before `char_col` (the cursor's char column within the line). The
+/// cursor's screen column shifts by this, or it lands left of the text it
+/// belongs to.
+pub(crate) fn hint_shift(
+    hints: &[crate::lsp::InlayHint],
+    line: usize,
+    row_start: usize,
+    char_col: usize,
+) -> u16 {
+    let mut width = 0_u16;
+    for hint in hints {
+        if hint.line == line && hint.col >= row_start && hint.col <= char_col {
+            width = width.saturating_add(
+                u16::try_from(UnicodeWidthStr::width(hint.label.as_str())).unwrap_or(u16::MAX),
+            );
+        }
+    }
+    width
+}
+
 /// Scrolls `top` (line, segment) just enough to keep `cursor` visible.
 pub(crate) fn ensure_visible(
     buffer: &Buffer,
@@ -268,6 +290,36 @@ mod tests {
         assert_eq!(offset_at_column("ab\tc", 0, 4), 0);
         assert_eq!(offset_at_column("a界b", 1, 4), 1);
         assert_eq!(offset_at_column("a界b", 2, 4), 2);
+    }
+
+    #[test]
+    fn hint_shift_counts_hints_before_the_cursor() {
+        let hints = vec![
+            crate::lsp::InlayHint {
+                line: 0,
+                col: 2,
+                label: ": i32".to_owned(),
+            },
+            crate::lsp::InlayHint {
+                line: 0,
+                col: 8,
+                label: ": u8".to_owned(),
+            },
+            crate::lsp::InlayHint {
+                line: 1,
+                col: 0,
+                label: "x".to_owned(),
+            },
+        ];
+        // Before the first hint, between them, and after both.
+        assert_eq!(hint_shift(&hints, 0, 0, 1), 0);
+        assert_eq!(hint_shift(&hints, 0, 0, 3), 5);
+        assert_eq!(hint_shift(&hints, 0, 0, 7), 5);
+        assert_eq!(hint_shift(&hints, 0, 0, 9), 9);
+        // A hint on an earlier visual row of the line does not shift.
+        assert_eq!(hint_shift(&hints, 0, 4, 7), 0);
+        // Other lines never shift.
+        assert_eq!(hint_shift(&hints, 1, 0, 4), 1);
     }
 
     #[test]

@@ -623,6 +623,77 @@ fn parse_jump_target(item: &Value) -> Option<JumpTarget> {
     })
 }
 
+/// One inlay hint, with char-based (not UTF-16) positions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InlayHint {
+    /// Zero-based buffer line.
+    pub(crate) line: usize,
+    /// Zero-based char column the hint is drawn before.
+    pub(crate) col: usize,
+    /// The hint text, including any server-requested padding.
+    pub(crate) label: String,
+}
+
+/// Parses a `textDocument/inlayHint` result into char-based hints, sorted
+/// by position.
+///
+/// `line_text` maps a zero-based line to its text, used to translate UTF-16
+/// columns to char columns.
+pub(crate) fn parse_inlay_hints(
+    result: &Value,
+    line_text: &dyn Fn(usize) -> Option<String>,
+) -> Vec<InlayHint> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(position) = item.get("position") else {
+            continue;
+        };
+        let (line, col16) = lsp_point(position);
+        let mut label = hint_label(item.get("label"));
+        if item
+            .get("paddingLeft")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && !label.starts_with(' ')
+        {
+            label.insert(0, ' ');
+        }
+        if item
+            .get("paddingRight")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && !label.ends_with(' ')
+        {
+            label.push(' ');
+        }
+        if label.is_empty() {
+            continue;
+        }
+        let col = line_text(line).map_or_else(|| col16, |text| utf16_col_to_char(&text, col16));
+        out.push(InlayHint { line, col, label });
+    }
+    out.sort_by_key(|hint| (hint.line, hint.col));
+    out
+}
+
+/// Flattens an inlay hint label — a string or an array of `{value}` parts —
+/// into one string. Parts may carry link targets, which we drop.
+fn hint_label(label: Option<&Value>) -> String {
+    match label {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("value").and_then(Value::as_str))
+            .collect(),
+        Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_)) | None => {
+            String::new()
+        }
+    }
+}
+
 /// Reads one LSP `{line, character}` position.
 fn lsp_point(point: &Value) -> (usize, usize) {
     let line = point.get("line").and_then(Value::as_u64).unwrap_or(0);
@@ -759,6 +830,20 @@ impl LspClient {
         });
         self.transport
             .request("textDocument/documentSymbol", &params)
+    }
+
+    /// Sends `textDocument/inlayHint` for a whole document — `end_line` is
+    /// the exclusive end of the requested range — and returns the request id
+    /// its reply will carry.
+    pub(crate) fn request_inlay_hints(&mut self, uri: &str, end_line: usize) -> i64 {
+        let params = serde_json::json!({
+            "textDocument": {"uri": uri},
+            "range": {
+                "start": {"line": 0, "character": 0},
+                "end": {"line": end_line, "character": 0},
+            },
+        });
+        self.transport.request("textDocument/inlayHint", &params)
     }
 }
 
@@ -1045,5 +1130,49 @@ mod tests {
         assert_eq!(parsed.first().map_or("", |s| s.name.as_str()), "degraded");
         assert_eq!(parsed.first().map_or(0, |s| s.line), 2);
         assert_eq!(parsed.first().map_or(0, |s| s.col16), 4);
+    }
+
+    #[test]
+    fn parse_inlay_hints_flattens_labels_and_pads() {
+        let result = serde_json::json!([
+            {
+                "position": {"line": 1, "character": 9},
+                "label": [{"value": ": "}, {"value": "Vec", "location": {"uri": "x"}}, {"value": "<i32>"}],
+            },
+            {
+                "position": {"line": 0, "character": 4},
+                "label": "&str",
+                "paddingRight": true,
+            },
+            {
+                "position": {"line": 2, "character": 0},
+                "label": "x",
+                "paddingLeft": true,
+            },
+        ]);
+        // Line 0 is `let v = 1;` — one UTF-16 unit per char.
+        let parsed = parse_inlay_hints(&result, &|line| {
+            (line == 0).then(|| "let v = 1;".to_owned())
+        });
+        assert_eq!(parsed.len(), 3);
+        // Sorted by position: the line-0 hint first, paddingRight applied.
+        assert_eq!(parsed.first().map_or("", |h| h.label.as_str()), "&str ");
+        assert_eq!(parsed.first().map_or(0, |h| h.col), 4);
+        // Rich labels flatten to their part values, link targets dropped.
+        assert_eq!(parsed.get(1).map_or("", |h| h.label.as_str()), ": Vec<i32>");
+        assert_eq!(parsed.get(1).map_or(0, |h| h.line), 1);
+        // paddingLeft prepends a space.
+        assert_eq!(parsed.get(2).map_or("", |h| h.label.as_str()), " x");
+    }
+
+    #[test]
+    fn parse_inlay_hints_handles_null_and_missing_fields() {
+        assert_eq!(parse_inlay_hints(&Value::Null, &|_| None), Vec::new());
+        let result = serde_json::json!([
+            {"position": {"line": 0, "character": 0}},
+            {"label": "no position"},
+            {"position": {"line": 0, "character": 0}, "label": ""},
+        ]);
+        assert_eq!(parse_inlay_hints(&result, &|_| None), Vec::new());
     }
 }

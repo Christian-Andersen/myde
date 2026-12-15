@@ -40,6 +40,8 @@ pub(crate) struct Buffer {
     pub(crate) language: Language,
     /// Diagnostics published by the language server, in buffer order.
     pub(crate) diagnostics: Vec<crate::lsp::Diagnostic>,
+    /// Inlay hints from the language server, sorted by position.
+    pub(crate) inlay_hints: Vec<crate::lsp::InlayHint>,
     /// Bumped by every edit, so callers can tell whether a command changed
     /// anything without diffing the rope.
     generation: u64,
@@ -68,6 +70,7 @@ impl Buffer {
             tabstop: language.tabstop,
             language,
             diagnostics: Vec::new(),
+            inlay_hints: Vec::new(),
             generation: 0,
         }
     }

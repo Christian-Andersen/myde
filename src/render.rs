@@ -410,7 +410,16 @@ fn render_pane(ed: &Editor, id: u64, rect: Rect, screen: &mut Screen) -> Option<
     let y = rect
         .y
         .saturating_add(u16::try_from(index).unwrap_or(u16::MAX));
-    let x = text_x.saturating_add(column.min(text_width.saturating_sub(1)));
+    // Inlay hints drawn before the cursor push it right, or it lands on the
+    // wrong character.
+    let row_start = rows.get(index).map_or(0, |row| row.start);
+    let char_col = buffer.cursor.saturating_sub(buffer.line_start(cursor_line));
+    let shift = layout::hint_shift(&buffer.inlay_hints, cursor_line, row_start, char_col);
+    let x = text_x.saturating_add(
+        column
+            .saturating_add(shift)
+            .min(text_width.saturating_sub(1)),
+    );
     screen.set_cursor(Some(Position { x, y }));
     Some(Position { x, y })
 }
@@ -429,6 +438,14 @@ fn draw_row(
     let text = buffer.line_text(row.line);
     let line_start = buffer.line_start(row.line);
     let tabstop = buffer.tabstop.max(1);
+    // Hints before the row's first char belong to an earlier segment; ones
+    // past the row's end belong to a later one.
+    let hints: Vec<&crate::lsp::InlayHint> = buffer
+        .inlay_hints
+        .iter()
+        .filter(|h| h.line == row.line)
+        .filter(|h| h.col >= row.start)
+        .collect();
     let linewise = selection.is_some_and(|selection| {
         selection.linewise && selection.start <= line_start && line_start < selection.end
     });
@@ -440,6 +457,7 @@ fn draw_row(
     let mut chars = 0_usize;
     let mut x = rect.x;
     let max_x = rect.right();
+    let mut hi = 0_usize;
     for grapheme in text.graphemes(true) {
         if chars >= row.end || x >= max_x {
             break;
@@ -449,14 +467,27 @@ fn draw_row(
             chars += count;
             continue;
         }
+        let index = line_start.saturating_add(chars);
+        let selected = linewise
+            || selection.is_some_and(|selection| index >= selection.start && index < selection.end);
+        // Inlay hints draw before the char they attach to. A hint sitting on
+        // this row's first char was drawn by the previous segment, at the
+        // wrap boundary.
+        while let Some(hint) = hints.get(hi) {
+            if hint.col > chars {
+                break;
+            }
+            hi += 1;
+            if hint.col == row.start && row.seg > 0 {
+                continue;
+            }
+            x = screen.draw_str(x, rect.y, max_x, &hint.label, hint_style(selected, theme));
+        }
         let width = if grapheme == "\t" {
             tabstop - column % tabstop
         } else {
             u16::try_from(UnicodeWidthStr::width(grapheme)).unwrap_or(u16::MAX)
         };
-        let index = line_start.saturating_add(chars);
-        let selected = linewise
-            || selection.is_some_and(|selection| index >= selection.start && index < selection.end);
         let mut style = if selected { theme.selection } else { theme.fg };
         // Underline diagnostics in their severity colour, keeping the row's
         // background so current-line and selection highlights stay intact.
@@ -481,7 +512,28 @@ fn draw_row(
         column = column.saturating_add(width);
         chars += count;
     }
+    // A hint at the row's end attaches after its last char; hints past the
+    // end belong to a later segment.
+    while let Some(hint) = hints.get(hi) {
+        if hint.col != row.end {
+            break;
+        }
+        hi += 1;
+        x = screen.draw_str(x, rect.y, max_x, &hint.label, hint_style(linewise, theme));
+    }
     x
+}
+
+/// The style for inlay hint text: the hint colour over the row's background,
+/// so current-line and selection highlights stay intact — the same rule
+/// diagnostic underlines follow.
+const fn hint_style(selected: bool, theme: &Theme) -> crate::screen::Style {
+    let base = if selected { theme.selection } else { theme.fg };
+    crate::screen::Style {
+        fg: theme.hint.fg,
+        bg: base.bg,
+        attrs: theme.hint.attrs,
+    }
 }
 
 /// The theme style for a diagnostic severity.
@@ -640,5 +692,113 @@ fn draw_palette(ed: &Editor, prompt: &Prompt, screen: &mut Screen) {
         let text = format!(" {name}  ");
         let x = screen.draw_str(0, y, size.width, &text, style);
         screen.draw_str(x, y, size.width, hint, hint_style);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lsp::InlayHint;
+
+    fn buffer_with(text: &str) -> Buffer {
+        Buffer::from_text("t", text, None, crate::config::language_for(None))
+    }
+
+    fn text_at(screen: &Screen, x: u16, y: u16) -> String {
+        match screen.cell(x, y).map(|cell| &cell.grapheme) {
+            Some(Grapheme::Text(text)) => text.to_string(),
+            Some(Grapheme::Blank | Grapheme::Tail) | None => String::new(),
+        }
+    }
+
+    #[test]
+    fn draws_hints_inline_before_their_char() {
+        let mut buffer = buffer_with("let x = 1;");
+        buffer.inlay_hints.push(InlayHint {
+            line: 0,
+            col: 5,
+            label: ": i32".to_owned(),
+        });
+        let mut screen = Screen::new(Size {
+            width: 40,
+            height: 1,
+        });
+        let row = Row {
+            line: 0,
+            seg: 0,
+            start: 0,
+            end: 10,
+        };
+        let end_x = draw_row(
+            &mut screen,
+            &buffer,
+            row,
+            Rect::new(0, 0, 40, 1),
+            &Theme::DARK,
+            None,
+            &[],
+        );
+        // "let x" then the hint, then " = 1;" pushed right by its width.
+        // (Spaces render as blanks, so they assert nothing here.)
+        assert_eq!(text_at(&screen, 4, 0), "x");
+        assert_eq!(text_at(&screen, 5, 0), ":");
+        assert_eq!(text_at(&screen, 9, 0), "2");
+        assert_eq!(text_at(&screen, 11, 0), "=");
+        assert_eq!(text_at(&screen, 13, 0), "1");
+        assert_eq!(text_at(&screen, 14, 0), ";");
+        assert_eq!(end_x, 15);
+    }
+
+    #[test]
+    fn wrap_boundary_hint_draws_once() {
+        let mut buffer = buffer_with("abcdefghij");
+        buffer.inlay_hints.push(InlayHint {
+            line: 0,
+            col: 5,
+            label: "X".to_owned(),
+        });
+        // Rows [0,5) and [5,10) at width 5; the hint sits on the boundary.
+        let first = Row {
+            line: 0,
+            seg: 0,
+            start: 0,
+            end: 5,
+        };
+        let second = Row {
+            line: 0,
+            seg: 1,
+            start: 5,
+            end: 10,
+        };
+        let mut screen = Screen::new(Size {
+            width: 10,
+            height: 2,
+        });
+        // The first segment draws it after its last char.
+        let end_x = draw_row(
+            &mut screen,
+            &buffer,
+            first,
+            Rect::new(0, 0, 10, 1),
+            &Theme::DARK,
+            None,
+            &[],
+        );
+        assert_eq!(text_at(&screen, 4, 0), "e");
+        assert_eq!(text_at(&screen, 5, 0), "X");
+        assert_eq!(end_x, 6);
+        // The second segment must not draw it again.
+        let end_x = draw_row(
+            &mut screen,
+            &buffer,
+            second,
+            Rect::new(0, 1, 10, 1),
+            &Theme::DARK,
+            None,
+            &[],
+        );
+        assert_eq!(text_at(&screen, 0, 1), "f");
+        assert_eq!(text_at(&screen, 5, 1), "");
+        assert_eq!(end_x, 5);
     }
 }

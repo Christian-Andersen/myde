@@ -61,6 +61,16 @@ enum PendingKind {
     Symbols { buffer_idx: usize },
 }
 
+/// An inlay hint request in flight. Hints get their own slot: they are
+/// best-effort background updates, so they must not cancel — or be cancelled
+/// by — the one interactive request in [`PendingRequest`].
+#[derive(Clone, Debug)]
+struct HintRequest {
+    client_idx: usize,
+    req_id: i64,
+    buffer_idx: usize,
+}
+
 /// The open symbol picker (`:symbols`): a filterable list of the buffer's
 /// document symbols; Enter jumps to the selected one.
 #[derive(Debug)]
@@ -117,6 +127,9 @@ pub(crate) struct Editor {
     pub(crate) lsp: Vec<crate::lsp::LspClient>,
     /// A server request sent to a language server, awaiting its reply.
     lsp_pending: Option<PendingRequest>,
+    /// An inlay hint request awaiting its reply, kept separate from the
+    /// interactive one.
+    lsp_hint_pending: Option<HintRequest>,
     /// The visible completion popup, once its items have arrived.
     pub(crate) completion: Option<Completion>,
     /// The open symbol picker, once `:symbols` has its reply.
@@ -181,6 +194,7 @@ impl Editor {
             ptys: Vec::new(),
             lsp: Vec::new(),
             lsp_pending: None,
+            lsp_hint_pending: None,
             completion: None,
             symbol_picker: None,
             root: Some(Node::leaf(Leaf {
@@ -529,8 +543,12 @@ impl Editor {
             for event in events {
                 match event {
                     crate::lsp::Incoming::Notification { method, params } => {
-                        if method == "textDocument/publishDiagnostics" {
-                            self.apply_diagnostics(&params);
+                        if method == "textDocument/publishDiagnostics"
+                            && let Some(buffer_idx) = self.apply_diagnostics(&params)
+                        {
+                            // The publish doubles as the readiness signal:
+                            // fetch (or refresh) the buffer's inlay hints.
+                            self.request_inlay_hints(idx, buffer_idx);
                         } else if (method == "window/logMessage" || method == "window/showMessage")
                             && let Some(message) = params.get("message").and_then(|m| m.as_str())
                         {
@@ -550,7 +568,9 @@ impl Editor {
                         }
                     }
                     crate::lsp::Incoming::Response { id, result, error } => {
-                        self.handle_lsp_response(idx, id, result, error);
+                        if !self.handle_hint_response(idx, id, result.as_ref()) {
+                            self.handle_lsp_response(idx, id, result, error);
+                        }
                     }
                     crate::lsp::Incoming::Exited => {
                         if let Some(client) = self.lsp.get_mut(idx) {
@@ -652,23 +672,17 @@ impl Editor {
     }
 
     /// Stores diagnostics from a `publishDiagnostics` notification on the
-    /// buffer whose path matches the notification's uri.
-    fn apply_diagnostics(&mut self, params: &serde_json::Value) {
-        let Some(uri) = params.get("uri").and_then(|u| u.as_str()) else {
-            return;
-        };
+    /// buffer whose path matches the notification's uri. Returns that
+    /// buffer's index when it was stored.
+    fn apply_diagnostics(&mut self, params: &serde_json::Value) -> Option<usize> {
+        let uri = params.get("uri").and_then(|u| u.as_str())?;
         let uri_path = crate::lsp::uri_to_path(uri);
-        let Some(buffer_idx) = self
+        let buffer_idx = self
             .buffers
             .iter()
-            .position(|b| b.path.as_ref() == Some(&uri_path))
-        else {
-            return;
-        };
+            .position(|b| b.path.as_ref() == Some(&uri_path))?;
         let mut diagnostics = {
-            let Some(buffer) = self.buffers.get(buffer_idx) else {
-                return;
-            };
+            let buffer = self.buffers.get(buffer_idx)?;
             crate::lsp::parse_diagnostics(params, &|line| {
                 (line < buffer.line_count()).then(|| buffer.line_text(line))
             })
@@ -678,6 +692,77 @@ impl Editor {
         if let Some(buffer) = self.buffers.get_mut(buffer_idx) {
             buffer.diagnostics = diagnostics;
         }
+        Some(buffer_idx)
+    }
+
+    /// Requests inlay hints for a buffer. Called whenever diagnostics land,
+    /// so the hints track the server's latest view of the document.
+    fn request_inlay_hints(&mut self, client_idx: usize, buffer_idx: usize) {
+        // One hint request per buffer at a time.
+        if self
+            .lsp_hint_pending
+            .as_ref()
+            .is_some_and(|req| req.client_idx == client_idx && req.buffer_idx == buffer_idx)
+        {
+            return;
+        }
+        let plan = {
+            let Some(buffer) = self.buffers.get(buffer_idx) else {
+                return;
+            };
+            let Some(path) = buffer.path.as_ref() else {
+                return;
+            };
+            (crate::lsp::path_to_uri(path), buffer.line_count())
+        };
+        let Some(client) = self.lsp.get_mut(client_idx) else {
+            return;
+        };
+        let req_id = client.request_inlay_hints(&plan.0, plan.1);
+        self.lsp_hint_pending = Some(HintRequest {
+            client_idx,
+            req_id,
+            buffer_idx,
+        });
+    }
+
+    /// Applies an inlay hint reply when it answers the pending hint request.
+    /// Returns true when the reply was consumed. Hint requests are
+    /// best-effort: an error answer just drops the update.
+    fn handle_hint_response(
+        &mut self,
+        idx: usize,
+        id: i64,
+        result: Option<&serde_json::Value>,
+    ) -> bool {
+        let Some(HintRequest {
+            client_idx,
+            req_id,
+            buffer_idx,
+        }) = self.lsp_hint_pending.as_ref()
+        else {
+            return false;
+        };
+        if *client_idx != idx || *req_id != id {
+            return false;
+        }
+        let buffer_idx = *buffer_idx;
+        self.lsp_hint_pending = None;
+        let Some(result) = result else {
+            return true;
+        };
+        let hints = {
+            let Some(buffer) = self.buffers.get(buffer_idx) else {
+                return true;
+            };
+            crate::lsp::parse_inlay_hints(result, &|line| {
+                (line < buffer.line_count()).then(|| buffer.line_text(line))
+            })
+        };
+        if let Some(buffer) = self.buffers.get_mut(buffer_idx) {
+            buffer.inlay_hints = hints;
+        }
+        true
     }
 
     /// Sends a `didChange` for the active buffer after a save so the server
