@@ -194,6 +194,7 @@ pub(crate) fn run(args: &Args) -> io::Result<ExitCode> {
         editor.pump_terminals();
         editor.pump_lsp();
         editor.pump_search();
+        editor.pump_task();
         let screen = editor.render();
         backend.present(&screen)?;
         if let Some(clipboard) = editor.take_clipboard() {

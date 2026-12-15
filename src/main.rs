@@ -14,6 +14,7 @@ mod pty;
 mod render;
 mod screen;
 mod search;
+mod task;
 mod term;
 mod view;
 mod vim;

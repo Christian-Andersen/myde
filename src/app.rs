@@ -132,6 +132,15 @@ pub(crate) struct Completion {
     pub(crate) buffer_idx: usize,
 }
 
+/// The display word for a diagnostic's severity.
+const fn severity_word(severity: u8) -> &'static str {
+    match severity {
+        crate::lsp::severity::ERROR => "error",
+        crate::lsp::severity::WARNING => "warning",
+        _ => "info",
+    }
+}
+
 /// Everything the editor knows.
 #[derive(Debug)]
 pub(crate) struct Editor {
@@ -150,8 +159,10 @@ pub(crate) struct Editor {
     lsp_hint_pending: Option<HintRequest>,
     /// The in-flight project search's report channel, pumped by the loop.
     search_rx: Option<std::sync::mpsc::Receiver<crate::search::SearchReport>>,
-    /// The active list buffer (`:grep` results, `:git` status): the buffer
-    /// holding it and one jump target per line.
+    /// The in-flight task's report channel, pumped by the loop.
+    task_rx: Option<std::sync::mpsc::Receiver<crate::task::TaskReport>>,
+    /// The active list buffer (`:grep` results, `:git`/`:task` lists): the
+    /// buffer holding it and one jump target per line.
     list: Option<ListBuffer>,
     /// The visible completion popup, once its items have arrived.
     pub(crate) completion: Option<Completion>,
@@ -219,6 +230,7 @@ impl Editor {
             lsp_pending: None,
             lsp_hint_pending: None,
             search_rx: None,
+            task_rx: None,
             list: None,
             completion: None,
             symbol_picker: None,
@@ -840,6 +852,95 @@ impl Editor {
         );
     }
 
+    /// Processes a finished task report: its diagnostics become a
+    /// quickfix-style list buffer with jump targets.
+    pub(crate) fn pump_task(&mut self) {
+        let report = self.task_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        let Some(report) = report else {
+            return;
+        };
+        self.task_rx = None;
+        if let Some(error) = report.error {
+            self.message_error(error);
+            return;
+        }
+        self.show_task_results(&report);
+    }
+
+    /// `:task <name>`: run one of the compiled-in check tasks (cargo,
+    /// ruff, ty) as a child process; its JSON output is parsed into
+    /// diagnostics and reported through a channel the loop pumps.
+    fn run_task(&mut self, tail: &str) {
+        let name = tail.trim();
+        let Some(spec) = crate::task::TASKS
+            .iter()
+            .find(|spec| spec.name == name)
+            .copied()
+        else {
+            let known = "(cargo, ruff, ty)";
+            if name.is_empty() {
+                self.message_error(format!("usage: :task <name> {known}"));
+            } else {
+                self.message_error(format!("task: unknown task: {name} {known}"));
+            }
+            return;
+        };
+        let Ok(root) = std::env::current_dir() else {
+            self.message_error("task: no current directory");
+            return;
+        };
+        // A second task replaces the first; the old worker's send then
+        // fails and its thread ends.
+        self.task_rx = None;
+        self.task_rx = Some(crate::task::spawn(spec, root));
+        self.message_info(format!("task {}: running...", spec.name));
+    }
+
+    /// Builds the results buffer for a finished task — one
+    /// `path:line:col  severity code: message` line per diagnostic — and
+    /// shows it as the active list buffer.
+    fn show_task_results(&mut self, report: &crate::task::TaskReport) {
+        let count = report.diagnostics.len();
+        if count == 0 {
+            self.message_info(format!("task {}: clean", report.name));
+            return;
+        }
+        let mut text = String::new();
+        let mut targets = Vec::new();
+        for entry in &report.diagnostics {
+            let diagnostic = &entry.diagnostic;
+            let shown = entry.path.strip_prefix(&report.root).unwrap_or(&entry.path);
+            let code = if diagnostic.code.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", diagnostic.code)
+            };
+            // Writing to a String never fails.
+            #[expect(clippy::let_underscore_must_use, reason = "String writes cannot fail")]
+            let _ = writeln!(
+                text,
+                "{}:{}:{}  {}{code}: {}",
+                shown.display(),
+                diagnostic.line + 1,
+                diagnostic.col + 1,
+                severity_word(diagnostic.severity),
+                diagnostic.message
+            );
+            targets.push(LineTarget {
+                path: entry.path.clone(),
+                line: diagnostic.line,
+                col16: entry.col16,
+            });
+        }
+        let suffix = if report.truncated { " (truncated)" } else { "" };
+        self.show_list(
+            &format!("task-{}", report.name),
+            &text,
+            targets,
+            format!("task {}: {count} diagnostics{suffix}", report.name),
+        );
+    }
+
     /// `:git` and its subcommands: status is the default, `diff [path]`
     /// shows the unified diff of the unstaged changes, `blame <path>` the
     /// per-line attribution of a worktree file.
@@ -1211,6 +1312,7 @@ impl Editor {
             "symbols" | "sym" => self.request_symbols(),
             "grep" => self.start_grep(tail),
             "git" => self.run_git(tail),
+            "task" => self.run_task(tail),
             "set" => self.apply_set(&arguments),
             "cd" => match arguments.first() {
                 Some(path) => match std::env::set_current_dir(path) {
@@ -2049,8 +2151,8 @@ impl Editor {
     }
 
     /// When the active buffer is a list buffer (`:grep` results, `:git`
-    /// status), jumps to the target on the cursor's line. Returns true when
-    /// it consumed the key.
+    /// status/blame, `:task` diagnostics), jumps to the target on the
+    /// cursor's line. Returns true when it consumed the key.
     pub(crate) fn jump_from_list(&mut self) -> bool {
         let Some(list) = self.list.as_ref() else {
             return false;
