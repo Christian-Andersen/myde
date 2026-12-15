@@ -7,7 +7,7 @@ use crate::command::Command;
 use crate::config::Theme;
 use crate::layout::{self, Row};
 use crate::prompt::{Kind, Prompt};
-use crate::screen::{Grapheme, Position, Rect, Screen, Size};
+use crate::screen::{Attrs, Grapheme, Position, Rect, Screen, Size};
 use crate::vim::Mode;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -158,14 +158,37 @@ fn render_pane(ed: &Editor, id: u64, rect: Rect, screen: &mut Screen) {
             };
             screen.draw_str(rect.x, y, text_x, &label, style);
         }
-        draw_row(
+        let diags: Vec<&crate::lsp::Diagnostic> = buffer
+            .diagnostics
+            .iter()
+            .filter(|d| d.line == row.line)
+            .collect();
+        let end_x = draw_row(
             screen,
             buffer,
             *row,
             Rect::new(text_x, y, text_width, 1),
             &theme,
             selection,
+            &diags,
         );
+        // End-of-line virtual text: the most severe diagnostic's message on
+        // the line, on the last visual segment only, never mid-line.
+        let last_seg = rows.get(index + 1).is_none_or(|next| next.line != row.line);
+        if last_seg && let Some(diag) = diags.iter().min_by_key(|d| d.severity) {
+            let message: String = diag
+                .message
+                .chars()
+                .take_while(|c| *c != '\n' && *c != '\r')
+                .collect();
+            screen.draw_str(
+                end_x,
+                y,
+                rect.right(),
+                &format!(" {message}"),
+                diag_style(diag.severity, &theme),
+            );
+        }
     }
 
     if status_height == 1 {
@@ -193,6 +216,8 @@ fn render_pane(ed: &Editor, id: u64, rect: Rect, screen: &mut Screen) {
     }
 }
 
+/// Draws one visual row and returns the x position after its last cell.
+/// `diags` are the diagnostics on the row's buffer line, in position order.
 fn draw_row(
     screen: &mut Screen,
     buffer: &Buffer,
@@ -200,7 +225,8 @@ fn draw_row(
     rect: Rect,
     theme: &Theme,
     selection: Option<Selection>,
-) {
+    diags: &[&crate::lsp::Diagnostic],
+) -> u16 {
     let text = buffer.line_text(row.line);
     let line_start = buffer.line_start(row.line);
     let tabstop = buffer.tabstop.max(1);
@@ -232,7 +258,18 @@ fn draw_row(
         let index = line_start.saturating_add(chars);
         let selected = linewise
             || selection.is_some_and(|selection| index >= selection.start && index < selection.end);
-        let style = if selected { theme.selection } else { theme.fg };
+        let mut style = if selected { theme.selection } else { theme.fg };
+        // Underline diagnostics in their severity colour, keeping the row's
+        // background so current-line and selection highlights stay intact.
+        // `chars` is the char column within the line, matching the ranges.
+        if let Some(diag) = diags
+            .iter()
+            .find(|d| chars >= d.col && chars < d.end_col.max(d.col + 1))
+        {
+            let diag = diag_style(diag.severity, theme);
+            style.fg = diag.fg;
+            style.attrs = style.attrs.with(Attrs::UNDERLINE);
+        }
         if grapheme == "\t" {
             let stop = x.saturating_add(width).min(max_x);
             while x < stop {
@@ -244,6 +281,18 @@ fn draw_row(
         }
         column = column.saturating_add(width);
         chars += count;
+    }
+    x
+}
+
+/// The theme style for a diagnostic severity.
+const fn diag_style(severity: u8, theme: &Theme) -> crate::screen::Style {
+    match severity {
+        crate::lsp::severity::ERROR => theme.diag_error,
+        crate::lsp::severity::WARNING => theme.diag_warn,
+        crate::lsp::severity::HINT => theme.diag_hint,
+        // INFO, and anything outside the spec's range, renders as info.
+        _ => theme.diag_info,
     }
 }
 

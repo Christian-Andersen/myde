@@ -81,6 +81,14 @@ impl Style {
             ..self
         }
     }
+
+    #[must_use]
+    pub(crate) const fn underline(self) -> Self {
+        Self {
+            attrs: self.attrs.with(Attrs::UNDERLINE),
+            ..self
+        }
+    }
 }
 
 /// The contents of a single grid cell.
@@ -240,12 +248,20 @@ impl Screen {
         cursor
     }
 
+    /// True when rendering `other` instead would produce the same frame:
+    /// identical size, cells, and cursor. Callers can skip the wire entirely.
+    #[must_use]
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        self.size == other.size && self.cells == other.cells && self.cursor == other.cursor
+    }
+
     /// Emits the minimal escape sequences needed to turn `prev` into `self`.
     pub(crate) fn present<W: Write>(&self, prev: &mut Self, out: &mut W) -> io::Result<()> {
         write!(out, "\x1b[?2026h\x1b[?25l")?;
         if self.size == prev.size {
             self.draw_diff(prev, out)?;
             prev.cells.clone_from(&self.cells);
+            prev.cursor = self.cursor;
         } else {
             write!(out, "\x1b[2J")?;
             self.draw_all(out)?;

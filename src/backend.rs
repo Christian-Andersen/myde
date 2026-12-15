@@ -11,6 +11,7 @@ use std::io::{self, BufWriter, Stdout, Write};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::Duration;
 
 /// Something the UI must react to.
 #[derive(Debug)]
@@ -18,6 +19,9 @@ pub(crate) enum InputEvent {
     Key(KeyPress),
     Resize(u16, u16),
     Paste(String),
+    /// A periodic wake-up so asynchronous sources (LSP, PTYs) are pumped and
+    /// rendered even while the user is idle.
+    Tick,
     Disconnected,
 }
 
@@ -55,7 +59,8 @@ impl Tui {
         let (width, height) = terminal::size()?;
         let size = Size { width, height };
         let (sender, receiver) = mpsc::channel();
-        spawn_input(sender)?;
+        spawn_input(sender.clone())?;
+        spawn_tick(sender)?;
         Ok(Self {
             out: BufWriter::new(io::stdout()),
             events: receiver,
@@ -71,6 +76,11 @@ impl Backend for Tui {
     }
 
     fn present(&mut self, screen: &Screen) -> io::Result<()> {
+        // An unchanged frame — an idle tick, or a pump with nothing new —
+        // costs nothing on the wire.
+        if screen.same_as(&self.previous) {
+            return Ok(());
+        }
         screen.present(&mut self.previous, &mut self.out)?;
         self.out.flush()
     }
@@ -144,6 +154,26 @@ fn spawn_input(sender: Sender<InputEvent>) -> io::Result<()> {
     Ok(())
 }
 
+/// Wakes the event loop every `TICK` so LSP and terminal output are pumped and
+/// rendered without waiting for a keypress. The thread ends when the receiver
+/// drops (the editor quits).
+fn spawn_tick(sender: Sender<InputEvent>) -> io::Result<()> {
+    const TICK: Duration = Duration::from_millis(150);
+    drop(
+        thread::Builder::new()
+            .name(String::from("tick"))
+            .spawn(move || {
+                loop {
+                    thread::sleep(TICK);
+                    if sender.send(InputEvent::Tick).is_err() {
+                        return;
+                    }
+                }
+            })?,
+    );
+    Ok(())
+}
+
 /// Runs the event loop until the editor quits.
 pub(crate) fn run(args: &Args) -> io::Result<ExitCode> {
     let mut backend = Tui::new()?;
@@ -151,6 +181,8 @@ pub(crate) fn run(args: &Args) -> io::Result<ExitCode> {
     // Adopt the real terminal size before anything is laid out, so a workspace
     // terminal spawns at the right grid.
     editor.resize(backend.size());
+    // Start language servers for any files opened on the command line.
+    editor.init_lsp();
     // No files on the command line: a terminal workspace (tmux replacement)
     // is the first thing on screen, in terminal mode and ready to type.
     if args.files.is_empty() {
@@ -160,6 +192,7 @@ pub(crate) fn run(args: &Args) -> io::Result<ExitCode> {
     loop {
         editor.resize(backend.size());
         editor.pump_terminals();
+        editor.pump_lsp();
         let screen = editor.render();
         backend.present(&screen)?;
         if let Some(clipboard) = editor.take_clipboard() {
@@ -169,6 +202,8 @@ pub(crate) fn run(args: &Args) -> io::Result<ExitCode> {
             InputEvent::Key(key) => editor.handle_key(key),
             InputEvent::Paste(text) => editor.handle_paste(&text),
             InputEvent::Resize(_width, _height) => {}
+            // The pump and render at the top of the loop do the work.
+            InputEvent::Tick => {}
             InputEvent::Disconnected => break,
         }
         if let Some(quit) = editor.take_quit() {

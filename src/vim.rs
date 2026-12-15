@@ -126,6 +126,8 @@ pub(crate) enum Pending {
     Replace,
     /// `f`, `t`, `F`, or `T` waits for the character to search for.
     Find(FindKind),
+    /// `]` or `[` waits for the motion it applies to (`d`: diagnostics).
+    Bracket(bool),
 }
 
 /// Which of `f`, `t`, `F`, and `T` was pressed.
@@ -475,6 +477,14 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
         }
         return;
     }
+    if let Some(Pending::Bracket(forward)) = ed.pending {
+        ed.pending = None;
+        ed.count = None;
+        if key.key == Key::Char('d') {
+            ed.diagnostic_jump(forward);
+        }
+        return;
+    }
     if key.mods.contains(Mods::CTRL) && key.key == Key::Char('w') {
         ed.pending = Some(Pending::Window);
         return;
@@ -613,6 +623,8 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
             ed.pending = Some(Pending::Shift(false));
             ed.count = (count > 1).then(|| u32::try_from(count).unwrap_or(u32::MAX));
         }
+        Key::Char(']') => ed.pending = Some(Pending::Bracket(true)),
+        Key::Char('[') => ed.pending = Some(Pending::Bracket(false)),
         Key::Char(_) | Key::Tab | Key::Backspace | Key::Insert | Key::F(_) | Key::Null => {}
     }
 }

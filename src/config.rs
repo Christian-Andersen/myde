@@ -55,6 +55,39 @@ pub(crate) fn language_for(path: Option<&Path>) -> Language {
     }
 }
 
+/// How to start an LSP server for a language, compiled in (zero config).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ServerSpec {
+    /// Executable name, resolved on `PATH`.
+    pub(crate) command: &'static str,
+    /// Command-line arguments.
+    pub(crate) args: &'static [&'static str],
+    /// `initializationOptions` as a JSON object, compiled in.
+    pub(crate) initialization_options: &'static str,
+}
+
+const RUST_ANALYZER: ServerSpec = ServerSpec {
+    command: "rust-analyzer",
+    args: &[],
+    // Match `just check`: surface clippy lints, not just rustc diagnostics.
+    initialization_options: r#"{"check": {"command": "clippy"}}"#,
+};
+
+const RUFF: ServerSpec = ServerSpec {
+    command: "ruff",
+    args: &["server"],
+    initialization_options: r#"{"lint": {"lineLength": 120}}"#,
+};
+
+/// The LSP server for a language, if one is configured.
+pub(crate) fn server_for(language: &Language) -> Option<ServerSpec> {
+    match language.name {
+        "rust" => Some(RUST_ANALYZER),
+        "python" => Some(RUFF),
+        _ => None,
+    }
+}
+
 /// Session-mutable editor options. Defaults are compiled in.
 #[expect(
     clippy::struct_excessive_bools,
@@ -100,6 +133,10 @@ pub(crate) struct Theme {
     pub(crate) visual_mode: Style,
     pub(crate) operator_mode: Style,
     pub(crate) terminal_mode: Style,
+    pub(crate) diag_error: Style,
+    pub(crate) diag_warn: Style,
+    pub(crate) diag_info: Style,
+    pub(crate) diag_hint: Style,
 }
 
 impl Theme {
@@ -122,6 +159,10 @@ impl Theme {
         visual_mode: Style::new(rgb(0xd2, 0xa8, 0xff), rgb(0x22, 0x28, 0x30)).bold(),
         operator_mode: Style::new(rgb(0xff, 0xa6, 0x57), rgb(0x22, 0x28, 0x30)).bold(),
         terminal_mode: Style::new(rgb(0x39, 0xc5, 0xcf), rgb(0x22, 0x28, 0x30)).bold(),
+        diag_error: Style::new(rgb(0xff, 0x7b, 0x72), rgb(0x1b, 0x1e, 0x24)).underline(),
+        diag_warn: Style::new(rgb(0xe5, 0xc0, 0x5b), rgb(0x1b, 0x1e, 0x24)).underline(),
+        diag_info: Style::new(rgb(0x79, 0xc0, 0xff), rgb(0x1b, 0x1e, 0x24)).underline(),
+        diag_hint: Style::new(rgb(0x8b, 0x94, 0x9e), rgb(0x1b, 0x1e, 0x24)).underline(),
     };
 }
 

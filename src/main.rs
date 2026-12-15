@@ -7,6 +7,7 @@ mod command;
 mod config;
 mod key;
 mod layout;
+mod lsp;
 mod prompt;
 mod pty;
 mod render;

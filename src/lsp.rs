@@ -1,0 +1,650 @@
+//! LSP client: JSON-RPC 2.0 over stdio.
+//!
+//! Mirrors the pty architecture so the single-threaded event loop never blocks:
+//!
+//! - **Reader thread**: reads `Content-Length`-framed messages from the server's
+//!   stdout and delivers them as [`Incoming`] over a channel.
+//! - **Writer thread**: owns the server's stdin and exits when its sender drops.
+//! - **Main thread**: sends requests/notifications and polls [`LspServer::try_recv`].
+//!
+//! Dropping an [`LspServer`] kills the child process.
+
+use crate::config;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread;
+
+/// An incoming message from a server, classified by the reader thread.
+#[derive(Debug)]
+pub(crate) enum Incoming {
+    /// A reply to one of our requests. The payload is consumed by the
+    /// features that issue requests (completion, references, ...).
+    Response,
+    /// A server-initiated request that expects a reply from us.
+    Request {
+        /// The id the server assigned.
+        id: i64,
+        /// The method name.
+        method: String,
+    },
+    /// A one-way notification from the server.
+    Notification {
+        /// The method name.
+        method: String,
+        /// The parameters.
+        params: Value,
+    },
+    /// The server closed its stdout (it exited or crashed).
+    Exited,
+}
+
+/// A spawned LSP server process and its I/O threads.
+#[derive(Debug)]
+pub(crate) struct LspServer {
+    /// The child handle, kept to kill and reap the process.
+    child: Child,
+    /// Sender to the writer thread; dropping it sends EOF to the server.
+    writer_tx: Sender<Vec<u8>>,
+    /// Receiver for classified messages from the reader thread.
+    rx: Receiver<Incoming>,
+    /// Next id to hand out for our requests.
+    next_id: i64,
+    /// Set once the server has been observed to exit.
+    exited: bool,
+}
+
+impl LspServer {
+    /// Spawns `command` with `args` and wires up the reader/writer threads.
+    pub(crate) fn spawn(
+        command: &str,
+        args: &[&str],
+        cwd: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
+        let mut cmd = Command::new(command);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            // LSP servers locate their own toolchain; keep the environment.
+            .stderr(Stdio::null());
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        let mut child = cmd.spawn()?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "no stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "no stdout"))?;
+
+        let (writer_tx, writer_rx) = channel::<Vec<u8>>();
+        thread::Builder::new()
+            .name(String::from("lsp-write"))
+            .spawn(move || write_loop(stdin, writer_rx))?;
+
+        let (event_tx, event_rx) = channel::<Incoming>();
+        thread::Builder::new()
+            .name(String::from("lsp-read"))
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                while let Ok(Some(message)) = read_message(&mut reader) {
+                    let incoming = classify(&message);
+                    if event_tx.send(incoming).is_err() {
+                        break;
+                    }
+                }
+                // EOF or a broken pipe: tell the main thread the server is gone.
+                drop(event_tx.send(Incoming::Exited));
+            })?;
+
+        Ok(Self {
+            child,
+            writer_tx,
+            rx: event_rx,
+            next_id: 1,
+            exited: false,
+        })
+    }
+
+    /// Sends a request and returns the id assigned to it.
+    pub(crate) fn request(&mut self, method: &str, params: &Value) -> i64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let message = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        self.send(&message);
+        id
+    }
+
+    /// Sends a one-way notification.
+    pub(crate) fn notify(&self, method: &str, params: &Value) {
+        let message = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        self.send(&message);
+    }
+
+    /// Replies to a server-initiated request with an empty result.
+    pub(crate) fn respond(&self, id: i64, result: &Value) {
+        let message = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        });
+        self.send(&message);
+    }
+
+    /// Serializes, frames, and queues one message for the writer thread.
+    fn send(&self, message: &Value) {
+        if self.exited {
+            return;
+        }
+        // A frame that will not serialize, or a full writer channel (thread
+        // gone), is not worth surfacing; the server will simply not get it.
+        if let Ok(bytes) = frame(message) {
+            drop(self.writer_tx.send(bytes));
+        }
+    }
+
+    /// Receives the next incoming message, if one is ready.
+    pub(crate) fn try_recv(&self) -> Option<Incoming> {
+        self.rx.try_recv().ok()
+    }
+
+    /// True once the server has been observed to exit.
+    pub(crate) const fn is_exited(&self) -> bool {
+        self.exited
+    }
+
+    /// Records that the server exited.
+    pub(crate) const fn mark_exited(&mut self) {
+        self.exited = true;
+    }
+}
+
+impl Drop for LspServer {
+    fn drop(&mut self) {
+        // Closing the writer signals EOF; killing reaps a stuck server. The
+        // reader thread sees EOF and stops once its receiver is dropped.
+        drop(self.child.kill());
+        drop(self.child.wait());
+    }
+}
+
+/// Writes queued bytes to the server's stdin until the channel closes.
+fn write_loop(mut stdin: impl Write, rx: Receiver<Vec<u8>>) {
+    for bytes in rx {
+        if stdin.write_all(&bytes).is_err() || stdin.flush().is_err() {
+            break;
+        }
+    }
+}
+
+/// Reads one `Content-Length`-framed JSON message. `Ok(None)` on clean EOF.
+fn read_message(reader: &mut BufReader<impl Read>) -> io::Result<Option<Value>> {
+    let mut content_length: Option<usize> = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((key, value)) = trimmed.split_once(':')
+            && key.eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse().ok();
+        }
+    }
+    let Some(length) = content_length else {
+        return Ok(None);
+    };
+    let mut body = vec![0_u8; length];
+    reader.read_exact(&mut body)?;
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(Some(value))
+}
+
+/// Serializes a message and prefixes the `Content-Length` header.
+fn frame(message: &Value) -> io::Result<Vec<u8>> {
+    let body = serde_json::to_vec(message)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut out = Vec::with_capacity(body.len().saturating_add(32));
+    out.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// Classifies a parsed message by the presence of `id` and `method`.
+fn classify(message: &Value) -> Incoming {
+    let method = message.get("method").and_then(Value::as_str);
+    let id = message.get("id").and_then(Value::as_i64);
+    match (id, method) {
+        (Some(id), Some(method)) => Incoming::Request {
+            id,
+            method: String::from(method),
+        },
+        (Some(_), None) => Incoming::Response,
+        (None, _) => Incoming::Notification {
+            method: method.map_or_else(String::new, String::from),
+            params: message.get("params").cloned().unwrap_or(Value::Null),
+        },
+    }
+}
+
+/// Parses a `file://` URL or plain path into a path.
+pub(crate) fn uri_to_path(uri: &str) -> std::path::PathBuf {
+    let rest = uri.strip_prefix("file://").unwrap_or(uri);
+    // We emit an empty authority, so an absolute path follows directly:
+    // "file:///tmp/x" -> "/tmp/x". Skip a host component if one is present.
+    let path = if rest.starts_with('/') {
+        rest
+    } else {
+        rest.split_once('/').map_or(rest, |(_, after)| after)
+    };
+    std::path::PathBuf::from(percent_decode(path))
+}
+
+/// Builds a `file://` URI from a path, percent-encoding the risky characters.
+pub(crate) fn path_to_uri(path: &std::path::Path) -> String {
+    let mut out = String::from("file://");
+    for c in path.to_string_lossy().chars() {
+        match c {
+            ' ' => out.push_str("%20"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Percent-decodes a URI path component.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_percent = bytes.get(i).is_some_and(|b| *b == b'%');
+        if is_percent && i + 2 < bytes.len() {
+            let high = bytes.get(i + 1).copied().and_then(hex_value);
+            let low = bytes.get(i + 2).copied().and_then(hex_value);
+            if let (Some(h), Some(l)) = (high, low) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        if let Some(&b) = bytes.get(i) {
+            out.push(b);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Decodes one hex digit, or `None` if not a hex digit.
+const fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// LSP severity, matching the spec's numeric values.
+pub(crate) mod severity {
+    /// An error.
+    pub(crate) const ERROR: u8 = 1;
+    /// A warning.
+    pub(crate) const WARNING: u8 = 2;
+    /// Informational.
+    pub(crate) const INFO: u8 = 3;
+    /// A hint.
+    pub(crate) const HINT: u8 = 4;
+}
+
+/// A unified diagnostic, with char-based (not UTF-16) positions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Diagnostic {
+    /// Zero-based buffer line of the range start.
+    pub(crate) line: usize,
+    /// Zero-based char column of the range start.
+    pub(crate) col: usize,
+    /// Zero-based char column of the range end (same line for single-line).
+    pub(crate) end_col: usize,
+    /// One of [`severity`].
+    pub(crate) severity: u8,
+    /// Diagnostic code, e.g. `E0308` or `MD013`.
+    pub(crate) code: String,
+    /// Tool that produced it, e.g. `rust-analyzer`.
+    pub(crate) source: String,
+    /// The human-readable message.
+    pub(crate) message: String,
+}
+
+/// Converts a UTF-16 code-unit column to a char column within `line`.
+fn utf16_col_to_char(line: &str, target: usize) -> usize {
+    let mut units = 0;
+    for (idx, c) in line.chars().enumerate() {
+        if units >= target {
+            return idx;
+        }
+        units += c.len_utf16();
+    }
+    line.chars().count()
+}
+
+/// Renders an LSP `code` (string or number) as a string.
+fn code_to_string(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => String::new(),
+    }
+}
+
+/// Compiled-in diagnostic filter rules (from the reference config).
+fn is_filtered(source: &str, severity: u8, code: &str) -> bool {
+    // Markdown line-length noise, regardless of source.
+    code == "MD013" || (source == "ty" && severity == severity::HINT)
+}
+
+/// Parses `textDocument/publishDiagnostics` params into char-based diagnostics.
+///
+/// `line_text` maps a zero-based line to its text, used to translate UTF-16
+/// columns to char columns. Diagnostics matching a filter rule are dropped.
+pub(crate) fn parse_diagnostics(
+    params: &Value,
+    line_text: &dyn Fn(usize) -> Option<String>,
+) -> Vec<Diagnostic> {
+    let Some(items) = params.get("diagnostics").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(message) = item.get("message").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(range) = item.get("range") else {
+            continue;
+        };
+        let (Some(start), Some(end)) = (range.get("start"), range.get("end")) else {
+            continue;
+        };
+        let start_line = start.get("line").and_then(Value::as_u64).unwrap_or(0);
+        let start_col16 = start.get("character").and_then(Value::as_u64).unwrap_or(0);
+        let end_line = end.get("line").and_then(Value::as_u64).unwrap_or(0);
+        let end_col16 = end.get("character").and_then(Value::as_u64).unwrap_or(0);
+        let severity = item
+            .get("severity")
+            .and_then(Value::as_u64)
+            .and_then(|value| u8::try_from(value).ok())
+            .unwrap_or(severity::INFO);
+        let source = item
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let code = item.get("code").map_or_else(String::new, code_to_string);
+
+        if is_filtered(&source, severity, &code) {
+            continue;
+        }
+
+        let line = usize::try_from(start_line).unwrap_or(usize::MAX);
+        let (col, end_col) = line_text(line).map_or_else(
+            || {
+                (
+                    usize::try_from(start_col16).unwrap_or(0),
+                    usize::try_from(end_col16).unwrap_or(0),
+                )
+            },
+            |text| {
+                let col = utf16_col_to_char(&text, usize::try_from(start_col16).unwrap_or(0));
+                let end_col = if end_line == start_line {
+                    utf16_col_to_char(&text, usize::try_from(end_col16).unwrap_or(0))
+                } else {
+                    text.chars().count()
+                };
+                (col, end_col)
+            },
+        );
+
+        out.push(Diagnostic {
+            line,
+            col,
+            end_col,
+            severity,
+            code,
+            source,
+            message: message.to_owned(),
+        });
+    }
+    out
+}
+
+/// One running LSP server: its transport plus per-language bookkeeping.
+#[derive(Debug)]
+pub(crate) struct LspClient {
+    /// The JSON-RPC transport.
+    pub(crate) transport: LspServer,
+    /// The language this server handles.
+    pub(crate) language: &'static str,
+    /// Whether the `initialized` notification has been sent.
+    notified: bool,
+    /// uri -> buffer index for documents opened here.
+    pub(crate) documents: BTreeMap<String, usize>,
+    /// Per-uri document version, for `didChange`.
+    versions: BTreeMap<String, i64>,
+}
+
+impl LspClient {
+    /// Spawns a server for `spec` and sends the `initialize` request.
+    pub(crate) fn spawn(
+        spec: &config::ServerSpec,
+        language: &'static str,
+        root_uri: &str,
+        cwd: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
+        let transport = LspServer::spawn(spec.command, spec.args, cwd)?;
+        let mut client = Self {
+            transport,
+            language,
+            notified: false,
+            documents: BTreeMap::new(),
+            versions: BTreeMap::new(),
+        };
+        let options: Value = serde_json::from_str(spec.initialization_options)
+            .unwrap_or_else(|_| Value::Object(Map::default()));
+        let params = serde_json::json!({
+            "processId": null,
+            "clientInfo": {"name": "myde", "version": "0.1.0"},
+            "rootUri": root_uri,
+            "capabilities": {},
+            "initializationOptions": options,
+        });
+        client.transport.request("initialize", &params);
+        Ok(client)
+    }
+
+    /// Sends `textDocument/didOpen` and records the document.
+    pub(crate) fn did_open(&mut self, uri: String, text: &str, buffer: usize) {
+        if !self.notified {
+            self.notified = true;
+            self.transport
+                .notify("initialized", &Value::Object(Map::default()));
+        }
+        let language_id = language_id(self.language);
+        self.transport.notify(
+            "textDocument/didOpen",
+            &serde_json::json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": language_id,
+                    "version": 1,
+                    "text": text,
+                }
+            }),
+        );
+        self.versions.insert(uri.clone(), 1);
+        self.documents.insert(uri, buffer);
+    }
+
+    /// Sends a full-text `textDocument/didChange` for `uri`.
+    pub(crate) fn did_change(&mut self, uri: &str, text: &str) {
+        let version = self.versions.get(uri).copied().unwrap_or(1) + 1;
+        self.versions.insert(uri.to_owned(), version);
+        self.transport.notify(
+            "textDocument/didChange",
+            &serde_json::json!({
+                "textDocument": {"uri": uri, "version": version},
+                "contentChanges": [{"text": text}],
+            }),
+        );
+    }
+}
+
+/// Maps a myde language name to an LSP `languageId`.
+fn language_id(language: &str) -> &'static str {
+    match language {
+        "rust" => "rust",
+        "python" => "python",
+        "nix" => "nix",
+        "shell" => "shellscript",
+        _ => "plaintext",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_prefixes_content_length() {
+        let message = serde_json::json!({"jsonrpc": "2.0", "method": "x"});
+        let framed = frame(&message).ok();
+        let text = String::from_utf8_lossy(&framed.unwrap_or_default()).into_owned();
+        assert!(text.starts_with("Content-Length: "));
+        assert!(text.contains("\r\n\r\n"));
+        let (_, body) = text.split_once("\r\n\r\n").unwrap_or(("", ""));
+        assert_eq!(serde_json::from_str::<Value>(body).ok(), Some(message));
+    }
+
+    #[test]
+    fn read_message_round_trip() {
+        let message = serde_json::json!({"jsonrpc": "2.0", "id": 7, "result": [1, 2, 3]});
+        let framed = frame(&message).ok().unwrap_or_default();
+        let mut reader = BufReader::new(framed.as_slice());
+        let parsed = read_message(&mut reader).ok().flatten();
+        assert_eq!(parsed, Some(message));
+    }
+
+    #[test]
+    fn read_message_returns_none_at_eof() {
+        let mut reader = BufReader::new(io::empty());
+        let parsed = read_message(&mut reader);
+        assert!(parsed.ok().flatten().is_none());
+    }
+
+    #[test]
+    fn read_message_ignores_extra_headers() {
+        let body = r#"{"jsonrpc":"2.0","method":"note"}"#;
+        let raw = format!(
+            "Content-Length: {}\r\nContent-Type: application/vscode-jsonrpc\r\n\r\n{body}",
+            body.len()
+        );
+        let bytes = raw.into_bytes();
+        let mut reader = BufReader::new(bytes.as_slice());
+        let parsed = read_message(&mut reader).ok().flatten();
+        assert_eq!(
+            parsed,
+            Some(serde_json::json!({"jsonrpc": "2.0", "method": "note"}))
+        );
+    }
+
+    #[test]
+    fn classify_response_notification_request() {
+        let response = classify(&serde_json::json!({"jsonrpc": "2.0", "id": 3, "result": null}));
+        assert!(matches!(response, Incoming::Response));
+
+        let notification = classify(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "window/logMessage"
+        }));
+        assert!(matches!(notification, Incoming::Notification { .. }));
+
+        let request = classify(&serde_json::json!(
+            {"jsonrpc": "2.0", "id": 9, "method": "workspace/configuration", "params": {}}
+        ));
+        assert!(matches!(request, Incoming::Request { id: 9, .. }));
+    }
+
+    #[test]
+    fn path_uri_round_trip() {
+        let path = std::path::Path::new("/tmp/a b#c.txt");
+        let uri = path_to_uri(path);
+        assert!(uri.starts_with("file://"));
+        let back = uri_to_path(&uri);
+        assert_eq!(back, path.to_path_buf());
+    }
+
+    #[test]
+    fn percent_decode_handles_spaces_and_hex() {
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%C3%A9"), "é");
+    }
+
+    #[test]
+    fn server_spawn_and_exit() {
+        use std::time::Duration;
+        // Spawn a trivial server that closes immediately; the reader should
+        // report Exited rather than hang.
+        let Ok(mut server) = LspServer::spawn("/bin/sh", &["-c", "exit 0"], None) else {
+            return;
+        };
+        let mut saw_exit = false;
+        for _ in 0..200 {
+            if server.is_exited() {
+                saw_exit = true;
+                break;
+            }
+            if matches!(server.try_recv(), Some(Incoming::Exited)) {
+                server.mark_exited();
+                saw_exit = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_exit);
+    }
+
+    #[test]
+    fn request_ids_increase() {
+        // `cat` echoes our requests back but never answers; we only care that
+        // the id counter advances.
+        let Ok(mut server) = LspServer::spawn("/bin/cat", &[], None) else {
+            return;
+        };
+        let a = server.request("x", &Value::Null);
+        let b = server.request("y", &Value::Null);
+        assert_eq!(b, a.saturating_add(1));
+    }
+}

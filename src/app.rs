@@ -47,6 +47,8 @@ pub(crate) struct Editor {
     pub(crate) terminals: Vec<crate::term::Terminal>,
     /// PTY handles for terminal panes, indexed by `Leaf.terminal`.
     pub(crate) ptys: Vec<crate::pty::PtyChild>,
+    /// Running language servers, one per language in use.
+    pub(crate) lsp: Vec<crate::lsp::LspClient>,
     pub(crate) root: Option<Node>,
     pub(crate) active: u64,
     next_pane: u64,
@@ -105,6 +107,7 @@ impl Editor {
             buffers,
             terminals: Vec::new(),
             ptys: Vec::new(),
+            lsp: Vec::new(),
             root: Some(Node::leaf(Leaf {
                 id: 0,
                 buffer: 0,
@@ -348,6 +351,185 @@ impl Editor {
             // but polling catches a child that outlives the reader thread.
             if !pty.is_exited() && pty.try_wait().is_some() {
                 pty.mark_exited();
+            }
+        }
+    }
+
+    /// Starts language servers for every file buffer open at launch.
+    pub(crate) fn init_lsp(&mut self) {
+        let count = self.buffers.len();
+        for idx in 0..count {
+            self.ensure_lsp_open(idx);
+        }
+    }
+
+    /// Ensures the language server for `buffer_idx` is running and the buffer
+    /// is opened on it. Called when a file is opened.
+    pub(crate) fn ensure_lsp_open(&mut self, buffer_idx: usize) {
+        let Some(language) = self.buffers.get(buffer_idx).map(|b| b.language.name) else {
+            return;
+        };
+        let Some(spec) = self
+            .buffers
+            .get(buffer_idx)
+            .and_then(|b| config::server_for(&b.language))
+        else {
+            return;
+        };
+        let Some(path) = self.buffers.get(buffer_idx).and_then(|b| b.path.clone()) else {
+            return;
+        };
+        let uri = crate::lsp::path_to_uri(&path);
+        let already_open = self
+            .lsp
+            .iter()
+            .any(|client| client.documents.values().any(|b| *b == buffer_idx));
+
+        // Find or spawn the server for this language.
+        let server_idx = if let Some(idx) = self.lsp.iter().position(|c| c.language == language) {
+            idx
+        } else {
+            let Some(idx) = self.spawn_lsp(&spec, language, &path) else {
+                return;
+            };
+            idx
+        };
+
+        if !already_open {
+            let Some(text) = self.buffers.get(buffer_idx).map(Buffer::text) else {
+                return;
+            };
+            if let Some(client) = self.lsp.get_mut(server_idx) {
+                client.did_open(uri, &text, buffer_idx);
+            }
+        }
+    }
+
+    /// Spawns the server for `language` rooted at `path`'s directory and
+    /// returns its index, or `None` when the server is not installed.
+    fn spawn_lsp(
+        &mut self,
+        spec: &config::ServerSpec,
+        language: &'static str,
+        path: &Path,
+    ) -> Option<usize> {
+        let root = path.parent().unwrap_or_else(|| Path::new("."));
+        let root_uri = crate::lsp::path_to_uri(root);
+        match crate::lsp::LspClient::spawn(spec, language, &root_uri, None) {
+            Ok(client) => {
+                self.lsp.push(client);
+                Some(self.lsp.len().saturating_sub(1))
+            }
+            // The server is not installed; stay silent and carry on.
+            Err(_) => None,
+        }
+    }
+
+    /// Processes pending LSP messages: stores diagnostics, surfaces server
+    /// messages, and answers server-initiated requests. Called from the loop.
+    pub(crate) fn pump_lsp(&mut self) {
+        let count = self.lsp.len();
+        for idx in 0..count {
+            // A server that has exited has nothing left to deliver.
+            if self
+                .lsp
+                .get(idx)
+                .is_some_and(|client| client.transport.is_exited())
+            {
+                continue;
+            }
+            // Drain this server's pending messages first, so we never hold a
+            // borrow of `self.lsp` across a mutation of `self`.
+            let mut events: Vec<crate::lsp::Incoming> = Vec::new();
+            if let Some(client) = self.lsp.get_mut(idx) {
+                while let Some(event) = client.transport.try_recv() {
+                    events.push(event);
+                }
+            }
+            for event in events {
+                match event {
+                    crate::lsp::Incoming::Notification { method, params } => {
+                        if method == "textDocument/publishDiagnostics" {
+                            self.apply_diagnostics(&params);
+                        } else if (method == "window/logMessage" || method == "window/showMessage")
+                            && let Some(message) = params.get("message").and_then(|m| m.as_str())
+                        {
+                            self.message_info(message.to_owned());
+                        }
+                    }
+                    crate::lsp::Incoming::Request { id, method } => {
+                        // `workspace/configuration` expects an array of
+                        // settings; every other server request gets null.
+                        let result = if method == "workspace/configuration" {
+                            serde_json::Value::Array(Vec::new())
+                        } else {
+                            serde_json::Value::Null
+                        };
+                        if let Some(client) = self.lsp.get_mut(idx) {
+                            client.transport.respond(id, &result);
+                        }
+                    }
+                    crate::lsp::Incoming::Response => {}
+                    crate::lsp::Incoming::Exited => {
+                        if let Some(client) = self.lsp.get_mut(idx) {
+                            client.transport.mark_exited();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stores diagnostics from a `publishDiagnostics` notification on the
+    /// buffer whose path matches the notification's uri.
+    fn apply_diagnostics(&mut self, params: &serde_json::Value) {
+        let Some(uri) = params.get("uri").and_then(|u| u.as_str()) else {
+            return;
+        };
+        let uri_path = crate::lsp::uri_to_path(uri);
+        let Some(buffer_idx) = self
+            .buffers
+            .iter()
+            .position(|b| b.path.as_ref() == Some(&uri_path))
+        else {
+            return;
+        };
+        let mut diagnostics = {
+            let Some(buffer) = self.buffers.get(buffer_idx) else {
+                return;
+            };
+            crate::lsp::parse_diagnostics(params, &|line| {
+                (line < buffer.line_count()).then(|| buffer.line_text(line))
+            })
+        };
+        // Position order, so `]d`/`[d` and end-of-line messages are stable.
+        diagnostics.sort_by_key(|d| (d.line, d.col));
+        if let Some(buffer) = self.buffers.get_mut(buffer_idx) {
+            buffer.diagnostics = diagnostics;
+        }
+    }
+
+    /// Sends a `didChange` for the active buffer after a save so the server
+    /// republishes diagnostics.
+    fn lsp_did_change_active(&mut self) {
+        let Some(buffer_idx) = self.leaf().map(|leaf| leaf.buffer) else {
+            return;
+        };
+        let Some(uri) = self
+            .buffers
+            .get(buffer_idx)
+            .and_then(|b| b.path.as_ref())
+            .map(|p| crate::lsp::path_to_uri(p))
+        else {
+            return;
+        };
+        let Some(text) = self.buffers.get(buffer_idx).map(Buffer::text) else {
+            return;
+        };
+        for client in &mut self.lsp {
+            if client.documents.values().any(|b| *b == buffer_idx) {
+                client.did_change(&uri, &text);
+                return;
             }
         }
     }
@@ -863,6 +1045,7 @@ impl Editor {
         match outcome {
             Some((Ok(()), name, lines, bytes)) => {
                 self.message_info(format!("\"{name}\" {lines}L, {bytes}B written"));
+                self.lsp_did_change_active();
                 true
             }
             Some((Err(error), _name, _lines, _bytes)) => {
@@ -900,6 +1083,7 @@ impl Editor {
         let Some(id) = self.open_buffer(path) else {
             return;
         };
+        self.ensure_lsp_open(id);
         let Some(leaf) = self.leaf() else {
             return;
         };
@@ -1176,6 +1360,59 @@ impl Editor {
             }
             None => self.message_error(format!("pattern not found: {pattern}")),
         }
+        self.ensure_visible();
+    }
+
+    /// Moves the cursor to the next (`forward`) or previous diagnostic in the
+    /// active buffer, wrapping around, and shows its message.
+    pub(crate) fn diagnostic_jump(&mut self, forward: bool) {
+        // Compute the cursor destination under an immutable borrow, cloning
+        // the target diagnostic so the borrow ends before we mutate.
+        let plan = self.buffer().and_then(|buffer| {
+            if buffer.diagnostics.is_empty() {
+                return None;
+            }
+            let current = (
+                buffer.line_of(buffer.cursor),
+                usize::from(buffer.column_at(buffer.cursor)),
+            );
+            let target = if forward {
+                buffer
+                    .diagnostics
+                    .iter()
+                    .find(|d| (d.line, d.col) > current)
+                    .or_else(|| buffer.diagnostics.first())
+            } else {
+                buffer
+                    .diagnostics
+                    .iter()
+                    .rev()
+                    .find(|d| (d.line, d.col) < current)
+                    .or_else(|| buffer.diagnostics.last())
+            }?;
+            let line = target.line.min(buffer.line_count().saturating_sub(1));
+            let line_start = buffer.line_start(line);
+            let line_chars = buffer.line_end(line).saturating_sub(line_start);
+            Some((
+                line_start.saturating_add(target.col.min(line_chars)),
+                target.clone(),
+            ))
+        });
+        let Some((cursor, target)) = plan else {
+            return;
+        };
+        if let Some(buffer) = self.buffer_mut() {
+            buffer.cursor = cursor.min(buffer.len_chars());
+        }
+        let source = if target.source.is_empty() {
+            String::new()
+        } else {
+            format!("{}: ", target.source)
+        };
+        self.message_info(format!(
+            "{source}{}",
+            target.message.replace(['\n', '\r'], " ")
+        ));
         self.ensure_visible();
     }
 
