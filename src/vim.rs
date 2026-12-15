@@ -428,6 +428,8 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
             }
             Key::Char('j') => move_screen(ed, true, count),
             Key::Char('k') => move_screen(ed, false, count),
+            Key::Char('d') => ed.request_definition(),
+            Key::Char('r') => ed.request_references(),
             Key::Char(_)
             | Key::Enter
             | Key::Esc

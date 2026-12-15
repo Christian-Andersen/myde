@@ -12,6 +12,7 @@ pub(crate) enum Command {
     ClosePane,
     NextPane,
     Palette,
+    Symbols,
     About,
 }
 
@@ -26,6 +27,7 @@ impl Command {
         Self::ClosePane,
         Self::NextPane,
         Self::Palette,
+        Self::Symbols,
         Self::About,
     ];
 
@@ -40,6 +42,7 @@ impl Command {
             Self::ClosePane => "close-pane",
             Self::NextPane => "next-pane",
             Self::Palette => "palette",
+            Self::Symbols => "symbols",
             Self::About => "about",
         }
     }
@@ -55,6 +58,7 @@ impl Command {
             Self::ClosePane => "Close the active pane",
             Self::NextPane => "Focus the next pane",
             Self::Palette => "Run a command by name",
+            Self::Symbols => "List the symbols of the current file",
             Self::About => "Show the build and configuration summary",
         }
     }

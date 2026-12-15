@@ -39,8 +39,71 @@ pub(crate) fn render(ed: &Editor, size: Size) -> Screen {
         }
     }
     draw_completion(ed, active_rect, cursor, &mut screen);
+    draw_symbols(ed, &mut screen);
     draw_minibuffer(ed, &mut screen);
     screen
+}
+
+/// Draws the symbol picker: a bottom list of the buffer's symbols, the
+/// selected row highlighted, details right-aligned. The filter query is
+/// echoed in the minibuffer by `draw_minibuffer`.
+fn draw_symbols(ed: &Editor, screen: &mut Screen) {
+    let Some(picker) = ed.symbol_picker.as_ref() else {
+        return;
+    };
+    let theme = ed.config.theme;
+    let matches = picker.filtered();
+    if matches.is_empty() {
+        return;
+    }
+    let size = screen.size();
+    let available = size.height.saturating_sub(2).min(8);
+    if available == 0 {
+        return;
+    }
+    let count = u16::try_from(matches.len())
+        .unwrap_or(u16::MAX)
+        .min(available);
+    let top = size.height.saturating_sub(1).saturating_sub(count);
+    let selected = picker.selected.min(matches.len().saturating_sub(1));
+    let first = selected.saturating_sub(usize::from(count).saturating_sub(1));
+
+    for (offset, &index) in matches
+        .iter()
+        .skip(first)
+        .take(usize::from(count))
+        .enumerate()
+    {
+        let Some(symbol) = picker.symbols.get(index) else {
+            continue;
+        };
+        let y = top.saturating_add(u16::try_from(offset).unwrap_or(u16::MAX));
+        let is_selected = first + offset == selected;
+        let style = if is_selected {
+            theme.popup_selected
+        } else {
+            theme.popup
+        };
+        screen.fill(Rect::new(0, y, size.width, 1), style);
+        let hint_style = if is_selected {
+            crate::screen::Style {
+                fg: theme.hint.fg,
+                bg: theme.popup_selected.bg,
+                attrs: theme.hint.attrs,
+            }
+        } else {
+            theme.hint
+        };
+        let text = format!(" {}", symbol.name);
+        let x = screen.draw_str(0, y, size.width, &text, style);
+        if let Some(detail) = symbol.detail.as_deref() {
+            let detail_w = u16::try_from(UnicodeWidthStr::width(detail)).unwrap_or(u16::MAX);
+            let detail_x = size.width.saturating_sub(detail_w.saturating_add(1));
+            if x < detail_x {
+                screen.draw_str(detail_x, y, size.width, detail, hint_style);
+            }
+        }
+    }
 }
 
 /// Maximum rows the completion popup shows before scrolling.
@@ -490,6 +553,17 @@ fn draw_minibuffer(ed: &Editor, screen: &mut Screen) {
 
     if let Some(prompt) = &ed.prompt {
         draw_prompt(ed, prompt, screen, y, style);
+    } else if let Some(picker) = &ed.symbol_picker {
+        // The symbol picker echoes its filter query on the minibuffer line.
+        let prefix = "symbols> ";
+        let x = screen.draw_str(0, y, size.width, prefix, style);
+        screen.draw_str(x, y, size.width, &picker.query, style);
+        let query_width = UnicodeWidthStr::width(picker.query.as_str());
+        let cursor_x = u16::try_from(prefix.len() + query_width).unwrap_or(u16::MAX);
+        screen.set_cursor(Some(Position {
+            x: cursor_x.min(size.width.saturating_sub(1)),
+            y,
+        }));
     } else if let Some((text, _error)) = &ed.message {
         screen.draw_str(1, y, size.width, text, style);
     }

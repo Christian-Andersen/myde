@@ -135,7 +135,7 @@ impl Prompt {
 }
 
 /// Cheap subsequence match: earlier matches score higher, empty matches all.
-fn fuzzy(needle: &str, haystack: &str) -> Option<i32> {
+pub(crate) fn fuzzy(needle: &str, haystack: &str) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);
     }

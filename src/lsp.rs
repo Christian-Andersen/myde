@@ -524,6 +524,105 @@ fn parse_edit_range(range: Option<&Value>) -> Option<((usize, usize), (usize, us
     Some((lsp_point(start), lsp_point(end)))
 }
 
+/// One document symbol from a `documentSymbol` reply.
+#[derive(Debug)]
+pub(crate) struct Symbol {
+    /// The symbol's name.
+    pub(crate) name: String,
+    /// Secondary text (e.g. a signature), when the server provides one.
+    pub(crate) detail: Option<String>,
+    /// Line of the symbol's selection-range start.
+    pub(crate) line: usize,
+    /// UTF-16 column of the selection-range start.
+    pub(crate) col16: usize,
+}
+
+/// Parses a `textDocument/documentSymbol` result into a flat list in
+/// document order; `children` follow their parent.
+pub(crate) fn parse_symbols(result: &Value) -> Vec<Symbol> {
+    let items: Vec<&Value> = match result {
+        Value::Array(array) => array.iter().collect(),
+        Value::Object(_) => vec![result],
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for item in items {
+        collect_symbol(item, &mut out);
+    }
+    out
+}
+
+/// Adds one symbol (and its children, recursively) to the flat list.
+fn collect_symbol(item: &Value, out: &mut Vec<Symbol>) {
+    if let Some(name) = item.get("name").and_then(Value::as_str) {
+        // The selection range is the preferred jump target; the full range
+        // and a nested `location.range` (some servers) are fallbacks.
+        let range = item
+            .get("selectionRange")
+            .or_else(|| item.get("range"))
+            .or_else(|| item.get("location").and_then(|loc| loc.get("range")));
+        if let Some(start) = range.and_then(|r| r.get("start")) {
+            let (line, col16) = lsp_point(start);
+            out.push(Symbol {
+                name: String::from(name),
+                detail: item.get("detail").and_then(Value::as_str).map(String::from),
+                line,
+                col16,
+            });
+        }
+    }
+    if let Some(children) = item.get("children").and_then(Value::as_array) {
+        for child in children {
+            collect_symbol(child, out);
+        }
+    }
+}
+
+/// One cursor destination from a definition or references reply.
+#[derive(Debug)]
+pub(crate) struct JumpTarget {
+    /// The file the destination lives in.
+    pub(crate) uri: String,
+    /// Zero-based line of the selection start.
+    pub(crate) line: usize,
+    /// UTF-16 column of the selection start.
+    pub(crate) col16: usize,
+}
+
+/// Parses a definition/references result — a single object, or an array of
+/// `Location` or `LocationLink` — into jump targets.
+pub(crate) fn parse_jump_result(result: &Value) -> Vec<JumpTarget> {
+    let items: Vec<&Value> = match result {
+        Value::Array(array) => array.iter().collect(),
+        Value::Object(_) => vec![result],
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Vec::new(),
+    };
+    items
+        .iter()
+        .filter_map(|item| parse_jump_target(item))
+        .collect()
+}
+
+/// Parses one `Location` or `LocationLink` into a jump target. A
+/// `LocationLink`'s selection range wins over its full range.
+fn parse_jump_target(item: &Value) -> Option<JumpTarget> {
+    let uri = item
+        .get("targetUri")
+        .or_else(|| item.get("uri"))
+        .and_then(Value::as_str)?;
+    let range = item
+        .get("targetSelectionRange")
+        .or_else(|| item.get("targetRange"))
+        .or_else(|| item.get("range"))?;
+    let start = range.get("start")?;
+    let (line, col16) = lsp_point(start);
+    Some(JumpTarget {
+        uri: String::from(uri),
+        line,
+        col16,
+    })
+}
+
 /// Reads one LSP `{line, character}` position.
 fn lsp_point(point: &Value) -> (usize, usize) {
     let line = point.get("line").and_then(Value::as_u64).unwrap_or(0);
@@ -571,7 +670,13 @@ impl LspClient {
             "processId": null,
             "clientInfo": {"name": "myde", "version": "0.1.0"},
             "rootUri": root_uri,
-            "capabilities": {},
+            // rust-analyzer only returns full DocumentSymbols (selection
+            // ranges, details, children) to clients that advertise this.
+            "capabilities": {
+                "textDocument": {
+                    "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
+                },
+            },
             "initializationOptions": options,
         });
         client.transport.request("initialize", &params);
@@ -623,6 +728,37 @@ impl LspClient {
             "context": {"triggerKind": 1},
         });
         self.transport.request("textDocument/completion", &params)
+    }
+
+    /// Sends `textDocument/definition` at a UTF-16 position and returns the
+    /// request id its reply will carry.
+    pub(crate) fn request_definition(&mut self, uri: &str, line: usize, col16: usize) -> i64 {
+        let params = serde_json::json!({
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": col16},
+        });
+        self.transport.request("textDocument/definition", &params)
+    }
+
+    /// Sends `textDocument/references` at a UTF-16 position, excluding the
+    /// declaration itself, and returns the request id its reply will carry.
+    pub(crate) fn request_references(&mut self, uri: &str, line: usize, col16: usize) -> i64 {
+        let params = serde_json::json!({
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": col16},
+            "context": {"includeDeclaration": false},
+        });
+        self.transport.request("textDocument/references", &params)
+    }
+
+    /// Sends `textDocument/documentSymbol` and returns the request id its
+    /// reply will carry.
+    pub(crate) fn request_document_symbol(&mut self, uri: &str) -> i64 {
+        let params = serde_json::json!({
+            "textDocument": {"uri": uri},
+        });
+        self.transport
+            .request("textDocument/documentSymbol", &params)
     }
 }
 
@@ -820,5 +956,94 @@ mod tests {
 
         // Null and other shapes yield nothing.
         assert!(parse_completions(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn parse_jump_result_handles_all_shapes() {
+        // An array of Locations (references).
+        let locations = serde_json::json!([
+            {"uri": "file:///a.rs", "range": {"start": {"line": 3, "character": 7}, "end": {"line": 3, "character": 9}}},
+            {"uri": "file:///b.rs", "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}},
+        ]);
+        let targets = parse_jump_result(&locations);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets.first().map_or(0, |t| t.line), 3);
+        assert_eq!(targets.first().map_or(0, |t| t.col16), 7);
+        assert_eq!(
+            targets.first().map_or("", |t| t.uri.as_str()),
+            "file:///a.rs"
+        );
+
+        // An array of LocationLinks (definition): selection range wins.
+        let links = serde_json::json!([
+            {
+                "targetUri": "file:///a.rs",
+                "targetRange": {"start": {"line": 9, "character": 0}, "end": {"line": 9, "character": 20}},
+                "targetSelectionRange": {"start": {"line": 9, "character": 4}, "end": {"line": 9, "character": 8}},
+            },
+        ]);
+        let targets = parse_jump_result(&links);
+        assert_eq!(targets.first().map_or(0, |t| t.line), 9);
+        assert_eq!(targets.first().map_or(0, |t| t.col16), 4);
+
+        // A single object (definition can answer with one Location).
+        let single = serde_json::json!({
+            "uri": "file:///c.rs",
+            "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 3}},
+        });
+        assert_eq!(parse_jump_result(&single).len(), 1);
+
+        // Null yields nothing.
+        assert!(parse_jump_result(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn parse_symbols_flattens_children_in_order() {
+        let symbols = serde_json::json!([
+            {
+                "name": "outer",
+                "detail": "struct",
+                "selectionRange": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 12}},
+                "children": [
+                    {
+                        "name": "field",
+                        "selectionRange": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 9}},
+                    },
+                ],
+            },
+            {"name": "main", "range": {"start": {"line": 5, "character": 3}, "end": {"line": 5, "character": 7}}},
+            {"detail": "no name, skipped"},
+        ]);
+        let parsed = parse_symbols(&symbols);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed.first().map_or("", |s| s.name.as_str()), "outer");
+        assert_eq!(parsed.first().map_or(0, |s| s.line), 0);
+        // The child follows its parent; the range-only symbol falls back to
+        // `range`; the nameless symbol is skipped.
+        assert_eq!(parsed.get(1).map_or("", |s| s.name.as_str()), "field");
+        assert_eq!(parsed.get(1).map_or(0, |s| s.col16), 4);
+        assert_eq!(parsed.get(2).map_or("", |s| s.name.as_str()), "main");
+        assert_eq!(parsed.get(2).map_or(0, |s| s.line), 5);
+        assert!(parse_symbols(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn parse_symbols_falls_back_to_location_range() {
+        // Some servers answer with a nested `location` and no selection
+        // range; the jump target then comes from `location.range.start`.
+        let symbols = serde_json::json!([
+            {
+                "name": "degraded",
+                "location": {
+                    "uri": "file:///a.rs",
+                    "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 8}},
+                },
+            },
+        ]);
+        let parsed = parse_symbols(&symbols);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed.first().map_or("", |s| s.name.as_str()), "degraded");
+        assert_eq!(parsed.first().map_or(0, |s| s.line), 2);
+        assert_eq!(parsed.first().map_or(0, |s| s.col16), 4);
     }
 }

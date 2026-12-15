@@ -38,12 +38,59 @@ pub(crate) struct Selection {
     pub(crate) linewise: bool,
 }
 
-/// A completion request sent to a server, awaiting its reply.
-#[derive(Debug)]
-struct CompletionRequest {
+/// A server request whose reply drives an editor action. Only one request
+/// is in flight: a new one replaces the pending slot, and late replies from
+/// replaced requests are ignored.
+#[derive(Clone, Debug)]
+struct PendingRequest {
     client_idx: usize,
     req_id: i64,
-    buffer_idx: usize,
+    kind: PendingKind,
+}
+
+/// What the reply to a pending request should do.
+#[derive(Clone, Debug)]
+enum PendingKind {
+    /// Raise the completion popup for this buffer.
+    Completion { buffer_idx: usize },
+    /// Jump to the first definition found, in this pane.
+    Definition { pane: u64 },
+    /// Jump to the first reference found, in this pane.
+    References { pane: u64 },
+    /// Open the symbol picker for this buffer.
+    Symbols { buffer_idx: usize },
+}
+
+/// The open symbol picker (`:symbols`): a filterable list of the buffer's
+/// document symbols; Enter jumps to the selected one.
+#[derive(Debug)]
+pub(crate) struct SymbolPicker {
+    /// All symbols of the buffer, in document order.
+    pub(crate) symbols: Vec<crate::lsp::Symbol>,
+    /// The filter query.
+    pub(crate) query: String,
+    /// Index into the filtered list.
+    pub(crate) selected: usize,
+    /// The buffer the symbols belong to.
+    pub(crate) buffer_idx: usize,
+}
+
+impl SymbolPicker {
+    /// The indices of the symbols whose name matches the query, in document
+    /// order, best match first.
+    pub(crate) fn filtered(&self) -> Vec<usize> {
+        let mut scored: Vec<(i32, usize)> = self
+            .symbols
+            .iter()
+            .enumerate()
+            .filter_map(|(index, symbol)| {
+                crate::prompt::fuzzy(self.query.as_str(), symbol.name.as_str())
+                    .map(|score| (score, index))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, index)| index).collect()
+    }
 }
 
 /// The visible completion popup and its selection.
@@ -68,10 +115,12 @@ pub(crate) struct Editor {
     pub(crate) ptys: Vec<crate::pty::PtyChild>,
     /// Running language servers, one per language in use.
     pub(crate) lsp: Vec<crate::lsp::LspClient>,
-    /// A completion request sent to a server, awaiting its reply.
-    completion_req: Option<CompletionRequest>,
+    /// A server request sent to a language server, awaiting its reply.
+    lsp_pending: Option<PendingRequest>,
     /// The visible completion popup, once its items have arrived.
     pub(crate) completion: Option<Completion>,
+    /// The open symbol picker, once `:symbols` has its reply.
+    pub(crate) symbol_picker: Option<SymbolPicker>,
     pub(crate) root: Option<Node>,
     pub(crate) active: u64,
     next_pane: u64,
@@ -131,8 +180,9 @@ impl Editor {
             terminals: Vec::new(),
             ptys: Vec::new(),
             lsp: Vec::new(),
-            completion_req: None,
+            lsp_pending: None,
             completion: None,
+            symbol_picker: None,
             root: Some(Node::leaf(Leaf {
                 id: 0,
                 buffer: 0,
@@ -215,6 +265,11 @@ impl Editor {
         }
         if self.prompt.is_some() {
             self.handle_prompt_key(key);
+            return;
+        }
+        // The symbol picker is modal: it owns every key while open.
+        if self.symbol_picker.is_some() {
+            self.handle_symbol_key(key);
             return;
         }
 
@@ -495,41 +550,102 @@ impl Editor {
                         }
                     }
                     crate::lsp::Incoming::Response { id, result, error } => {
-                        // Only a completion reply carries a payload we use;
-                        // match on both the client and the request id.
-                        let is_completion = self
-                            .completion_req
-                            .as_ref()
-                            .is_some_and(|req| req.req_id == id && req.client_idx == idx);
-                        if is_completion {
-                            let buffer_idx =
-                                self.completion_req.as_ref().map_or(0, |req| req.buffer_idx);
-                            self.completion_req = None;
-                            if let Some(error) = error.as_ref() {
-                                let message = error
-                                    .get("message")
-                                    .and_then(|m| m.as_str())
-                                    .unwrap_or("completion failed");
-                                self.message_error(message.to_owned());
-                            } else {
-                                let items = result
-                                    .as_ref()
-                                    .map_or_else(Vec::new, crate::lsp::parse_completions);
-                                if !items.is_empty() && self.buffers.get(buffer_idx).is_some() {
-                                    self.completion = Some(Completion {
-                                        items,
-                                        selected: 0,
-                                        buffer_idx,
-                                    });
-                                }
-                            }
-                        }
+                        self.handle_lsp_response(idx, id, result, error);
                     }
                     crate::lsp::Incoming::Exited => {
                         if let Some(client) = self.lsp.get_mut(idx) {
                             client.transport.mark_exited();
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Applies a server reply to the pending request it answers: completion
+    /// raises the popup, definition/references jump, symbols open the
+    /// picker. Replies that match no pending request are late answers to
+    /// replaced requests and are ignored.
+    fn handle_lsp_response(
+        &mut self,
+        idx: usize,
+        id: i64,
+        result: Option<serde_json::Value>,
+        error: Option<serde_json::Value>,
+    ) {
+        // The reply belongs to the pending request when both the client and
+        // the id match; anything else is a late answer to a replaced request.
+        let matches = self
+            .lsp_pending
+            .as_ref()
+            .is_some_and(|req| req.req_id == id && req.client_idx == idx);
+        if !matches {
+            return;
+        }
+        let Some(PendingRequest { kind, .. }) = self.lsp_pending.take() else {
+            return;
+        };
+        if let Some(error) = error {
+            let message = error
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("request failed");
+            self.message_error(message.to_owned());
+            return;
+        }
+        let result = result.unwrap_or(serde_json::Value::Null);
+        match kind {
+            PendingKind::Completion { buffer_idx } => {
+                let items = crate::lsp::parse_completions(&result);
+                if !items.is_empty() && self.buffers.get(buffer_idx).is_some() {
+                    self.completion = Some(Completion {
+                        items,
+                        selected: 0,
+                        buffer_idx,
+                    });
+                }
+            }
+            PendingKind::Definition { pane } => {
+                let targets = crate::lsp::parse_jump_result(&result);
+                match targets.first() {
+                    Some(target) => {
+                        self.jump_to_location(
+                            pane,
+                            &target.uri,
+                            target.line,
+                            target.col16,
+                            targets.len(),
+                        );
+                    }
+                    None => self.message_info("no definition found"),
+                }
+            }
+            PendingKind::References { pane } => {
+                let targets = crate::lsp::parse_jump_result(&result);
+                match targets.first() {
+                    Some(target) => {
+                        self.jump_to_location(
+                            pane,
+                            &target.uri,
+                            target.line,
+                            target.col16,
+                            targets.len(),
+                        );
+                    }
+                    None => self.message_info("no references found"),
+                }
+            }
+            PendingKind::Symbols { buffer_idx } => {
+                let symbols = crate::lsp::parse_symbols(&result);
+                if symbols.is_empty() {
+                    self.message_info("no symbols found");
+                } else {
+                    self.symbol_picker = Some(SymbolPicker {
+                        symbols,
+                        query: String::new(),
+                        selected: 0,
+                        buffer_idx,
+                    });
                 }
             }
         }
@@ -755,6 +871,7 @@ impl Editor {
                 self.split_active(Split::Cols, buffer);
             }
             "term" | "terminal" => self.spawn_terminal(),
+            "symbols" | "sym" => self.request_symbols(),
             "set" => self.apply_set(&arguments),
             "cd" => match arguments.first() {
                 Some(path) => match std::env::set_current_dir(path) {
@@ -1064,6 +1181,7 @@ impl Editor {
             Command::ClosePane => self.close_active(),
             Command::NextPane => self.next_pane(),
             Command::Palette => self.start_prompt(Kind::Palette),
+            Command::Symbols => self.request_symbols(),
             Command::About => {
                 let message = format!(
                     "myde {} — {} buffer(s), {} pane(s), single process",
@@ -1471,14 +1589,12 @@ impl Editor {
         self.ensure_visible();
     }
 
-    /// Requests completion for the active buffer at the cursor. The popup
-    /// appears when the server's reply is pumped in.
-    pub(crate) fn request_completion(&mut self) {
-        let Some(buffer_idx) = self.leaf().map(|leaf| leaf.buffer) else {
-            return;
-        };
-        // Compute the uri and the UTF-16 cursor position under one borrow.
-        let plan = self.buffers.get(buffer_idx).and_then(|buffer| {
+    /// The client index, uri, and UTF-16 cursor position for a request on
+    /// the active buffer's file. `None` for scratch buffers and when no
+    /// running server handles the language.
+    fn active_lsp_plan(&self) -> Option<(usize, String, usize, usize)> {
+        let buffer_idx = self.leaf().map(|leaf| leaf.buffer)?;
+        let (uri, line, col16) = self.buffers.get(buffer_idx).and_then(|buffer| {
             let path = buffer.path.as_ref()?;
             let uri = crate::lsp::path_to_uri(path);
             let line = buffer.line_of(buffer.cursor);
@@ -1486,27 +1602,214 @@ impl Editor {
             let char_col = usize::from(buffer.column_at(buffer.cursor));
             let col16 = crate::lsp::char_to_utf16_col(&line_text, char_col);
             Some((uri, line, col16))
-        });
-        let Some((uri, line, col16)) = plan else {
-            return;
-        };
-        // The client serving this buffer.
-        let Some(client_idx) = self
+        })?;
+        let client_idx = self
             .lsp
             .iter()
-            .position(|c| c.documents.values().any(|b| *b == buffer_idx))
-        else {
+            .position(|c| c.documents.values().any(|b| *b == buffer_idx))?;
+        Some((client_idx, uri, line, col16))
+    }
+
+    /// Requests completion for the active buffer at the cursor. The popup
+    /// appears when the server's reply is pumped in.
+    pub(crate) fn request_completion(&mut self) {
+        let Some((client_idx, uri, line, col16)) = self.active_lsp_plan() else {
+            return;
+        };
+        let Some(buffer_idx) = self.leaf().map(|leaf| leaf.buffer) else {
             return;
         };
         let Some(client) = self.lsp.get_mut(client_idx) else {
             return;
         };
         let req_id = client.request_completion(&uri, line, col16);
-        self.completion_req = Some(CompletionRequest {
+        self.lsp_pending = Some(PendingRequest {
             client_idx,
             req_id,
-            buffer_idx,
+            kind: PendingKind::Completion { buffer_idx },
         });
+    }
+
+    /// Requests the definition of the symbol under the cursor; the reply
+    /// jumps there.
+    pub(crate) fn request_definition(&mut self) {
+        let pane = self.active;
+        let Some((client_idx, uri, line, col16)) = self.active_lsp_plan() else {
+            return;
+        };
+        let Some(client) = self.lsp.get_mut(client_idx) else {
+            return;
+        };
+        let req_id = client.request_definition(&uri, line, col16);
+        self.lsp_pending = Some(PendingRequest {
+            client_idx,
+            req_id,
+            kind: PendingKind::Definition { pane },
+        });
+    }
+
+    /// Requests references to the symbol under the cursor; the reply jumps
+    /// to the first one and reports how many there are.
+    pub(crate) fn request_references(&mut self) {
+        let pane = self.active;
+        let Some((client_idx, uri, line, col16)) = self.active_lsp_plan() else {
+            return;
+        };
+        let Some(client) = self.lsp.get_mut(client_idx) else {
+            return;
+        };
+        let req_id = client.request_references(&uri, line, col16);
+        self.lsp_pending = Some(PendingRequest {
+            client_idx,
+            req_id,
+            kind: PendingKind::References { pane },
+        });
+    }
+
+    /// Requests the document symbols of the active buffer; the reply opens
+    /// the symbol picker.
+    pub(crate) fn request_symbols(&mut self) {
+        let Some(buffer_idx) = self.leaf().map(|leaf| leaf.buffer) else {
+            return;
+        };
+        let Some((client_idx, uri, _, _)) = self.active_lsp_plan() else {
+            self.message_info("no language server for this file");
+            return;
+        };
+        let Some(client) = self.lsp.get_mut(client_idx) else {
+            return;
+        };
+        let req_id = client.request_document_symbol(&uri);
+        self.lsp_pending = Some(PendingRequest {
+            client_idx,
+            req_id,
+            kind: PendingKind::Symbols { buffer_idx },
+        });
+    }
+
+    /// Handles a key while the symbol picker is open. The picker is modal:
+    /// keys it does not consume are ignored.
+    fn handle_symbol_key(&mut self, key: KeyPress) {
+        let ctrl = key.mods.contains(Mods::CTRL);
+        match key.key {
+            Key::Esc => self.symbol_picker = None,
+            Key::Enter => self.symbol_accept(),
+            Key::Tab | Key::Down => self.symbol_move(true),
+            Key::Up => self.symbol_move(false),
+            Key::Char('n') if ctrl => self.symbol_move(true),
+            Key::Char('p') if ctrl => self.symbol_move(false),
+            Key::Backspace => {
+                if let Some(picker) = &mut self.symbol_picker {
+                    picker.query.pop();
+                    picker.selected = 0;
+                }
+            }
+            Key::Char(c) if !ctrl && !key.mods.contains(Mods::ALT) => {
+                if let Some(picker) = &mut self.symbol_picker {
+                    picker.query.push(c);
+                    picker.selected = 0;
+                }
+            }
+            Key::Char(_)
+            | Key::Delete
+            | Key::Insert
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Left
+            | Key::Right
+            | Key::F(_)
+            | Key::Null => {}
+        }
+    }
+
+    /// Moves the symbol selection down (`forward`) or up, wrapping.
+    fn symbol_move(&mut self, forward: bool) {
+        let Some(picker) = &mut self.symbol_picker else {
+            return;
+        };
+        let count = picker.filtered().len();
+        if count > 0 {
+            picker.selected = if forward {
+                (picker.selected + 1) % count
+            } else {
+                (picker.selected + count - 1) % count
+            };
+        }
+    }
+
+    /// Jumps to the selected symbol and closes the picker.
+    fn symbol_accept(&mut self) {
+        // Compute the jump plan under one borrow of the picker.
+        let plan = self.symbol_picker.as_ref().and_then(|picker| {
+            let filtered = picker.filtered();
+            let &index = filtered.get(picker.selected)?;
+            let symbol = picker.symbols.get(index)?;
+            Some((picker.buffer_idx, symbol.line, symbol.col16))
+        });
+        let Some((buffer_idx, line, col16)) = plan else {
+            return;
+        };
+        let uri = self
+            .buffers
+            .get(buffer_idx)
+            .and_then(|buffer| buffer.path.as_ref())
+            .map_or_else(String::new, |path| crate::lsp::path_to_uri(path));
+        let pane = self.active;
+        self.symbol_picker = None;
+        if uri.is_empty() {
+            return;
+        }
+        self.jump_to_location(pane, &uri, line, col16, 1);
+    }
+
+    /// Moves a pane to a location: reuses the buffer when its file is
+    /// already open, otherwise opens it (and starts its server). `count` is
+    /// how many locations the server returned; more than one is reported.
+    fn jump_to_location(&mut self, pane: u64, uri: &str, line: usize, col16: usize, count: usize) {
+        let path = crate::lsp::uri_to_path(uri);
+        let existing = self
+            .buffers
+            .iter()
+            .position(|b| b.path.as_deref() == Some(path.as_path()));
+        let id = match existing {
+            Some(id) => id,
+            None => match self.open_buffer(&path) {
+                Some(id) => {
+                    self.ensure_lsp_open(id);
+                    id
+                }
+                // open_buffer already reported the failure.
+                None => return,
+            },
+        };
+        let Some(root) = self.root.as_mut() else {
+            return;
+        };
+        let Some(leaf) = root.find_mut(pane) else {
+            // The pane closed while the request was in flight.
+            return;
+        };
+        leaf.buffer = id;
+        leaf.top_line = 0;
+        leaf.top_seg = 0;
+        if let Some(buffer) = self.buffers.get_mut(id) {
+            let line = line.min(buffer.line_count().saturating_sub(1));
+            let line_text = buffer.line_text(line);
+            let col = crate::lsp::utf16_col_to_char(&line_text, col16);
+            let line_chars = buffer
+                .line_end(line)
+                .saturating_sub(buffer.line_start(line));
+            buffer.cursor = buffer.line_start(line).saturating_add(col.min(line_chars));
+        }
+        self.active = pane;
+        self.mode = Mode::Normal;
+        self.completion = None;
+        if count > 1 {
+            self.message_info(format!("{count} references"));
+        }
+        self.ensure_visible();
     }
 
     /// Moves the completion selection to the next item, wrapping.
