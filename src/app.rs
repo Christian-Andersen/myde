@@ -38,6 +38,25 @@ pub(crate) struct Selection {
     pub(crate) linewise: bool,
 }
 
+/// A completion request sent to a server, awaiting its reply.
+#[derive(Debug)]
+struct CompletionRequest {
+    client_idx: usize,
+    req_id: i64,
+    buffer_idx: usize,
+}
+
+/// The visible completion popup and its selection.
+#[derive(Debug)]
+pub(crate) struct Completion {
+    /// The items, in server order.
+    pub(crate) items: Vec<crate::lsp::CompletionItem>,
+    /// The selected item's index.
+    pub(crate) selected: usize,
+    /// The buffer the completion applies to.
+    pub(crate) buffer_idx: usize,
+}
+
 /// Everything the editor knows.
 #[derive(Debug)]
 pub(crate) struct Editor {
@@ -49,6 +68,10 @@ pub(crate) struct Editor {
     pub(crate) ptys: Vec<crate::pty::PtyChild>,
     /// Running language servers, one per language in use.
     pub(crate) lsp: Vec<crate::lsp::LspClient>,
+    /// A completion request sent to a server, awaiting its reply.
+    completion_req: Option<CompletionRequest>,
+    /// The visible completion popup, once its items have arrived.
+    pub(crate) completion: Option<Completion>,
     pub(crate) root: Option<Node>,
     pub(crate) active: u64,
     next_pane: u64,
@@ -108,6 +131,8 @@ impl Editor {
             terminals: Vec::new(),
             ptys: Vec::new(),
             lsp: Vec::new(),
+            completion_req: None,
+            completion: None,
             root: Some(Node::leaf(Leaf {
                 id: 0,
                 buffer: 0,
@@ -469,7 +494,37 @@ impl Editor {
                             client.transport.respond(id, &result);
                         }
                     }
-                    crate::lsp::Incoming::Response => {}
+                    crate::lsp::Incoming::Response { id, result, error } => {
+                        // Only a completion reply carries a payload we use;
+                        // match on both the client and the request id.
+                        let is_completion = self
+                            .completion_req
+                            .as_ref()
+                            .is_some_and(|req| req.req_id == id && req.client_idx == idx);
+                        if is_completion {
+                            let buffer_idx =
+                                self.completion_req.as_ref().map_or(0, |req| req.buffer_idx);
+                            self.completion_req = None;
+                            if let Some(error) = error.as_ref() {
+                                let message = error
+                                    .get("message")
+                                    .and_then(|m| m.as_str())
+                                    .unwrap_or("completion failed");
+                                self.message_error(message.to_owned());
+                            } else {
+                                let items = result
+                                    .as_ref()
+                                    .map_or_else(Vec::new, crate::lsp::parse_completions);
+                                if !items.is_empty() && self.buffers.get(buffer_idx).is_some() {
+                                    self.completion = Some(Completion {
+                                        items,
+                                        selected: 0,
+                                        buffer_idx,
+                                    });
+                                }
+                            }
+                        }
+                    }
                     crate::lsp::Incoming::Exited => {
                         if let Some(client) = self.lsp.get_mut(idx) {
                             client.transport.mark_exited();
@@ -1413,6 +1468,105 @@ impl Editor {
             "{source}{}",
             target.message.replace(['\n', '\r'], " ")
         ));
+        self.ensure_visible();
+    }
+
+    /// Requests completion for the active buffer at the cursor. The popup
+    /// appears when the server's reply is pumped in.
+    pub(crate) fn request_completion(&mut self) {
+        let Some(buffer_idx) = self.leaf().map(|leaf| leaf.buffer) else {
+            return;
+        };
+        // Compute the uri and the UTF-16 cursor position under one borrow.
+        let plan = self.buffers.get(buffer_idx).and_then(|buffer| {
+            let path = buffer.path.as_ref()?;
+            let uri = crate::lsp::path_to_uri(path);
+            let line = buffer.line_of(buffer.cursor);
+            let line_text = buffer.line_text(line);
+            let char_col = usize::from(buffer.column_at(buffer.cursor));
+            let col16 = crate::lsp::char_to_utf16_col(&line_text, char_col);
+            Some((uri, line, col16))
+        });
+        let Some((uri, line, col16)) = plan else {
+            return;
+        };
+        // The client serving this buffer.
+        let Some(client_idx) = self
+            .lsp
+            .iter()
+            .position(|c| c.documents.values().any(|b| *b == buffer_idx))
+        else {
+            return;
+        };
+        let Some(client) = self.lsp.get_mut(client_idx) else {
+            return;
+        };
+        let req_id = client.request_completion(&uri, line, col16);
+        self.completion_req = Some(CompletionRequest {
+            client_idx,
+            req_id,
+            buffer_idx,
+        });
+    }
+
+    /// Moves the completion selection to the next item, wrapping.
+    pub(crate) const fn completion_next(&mut self) {
+        if let Some(completion) = &mut self.completion {
+            let count = completion.items.len();
+            if count > 0 {
+                completion.selected = (completion.selected + 1) % count;
+            }
+        }
+    }
+
+    /// Moves the completion selection to the previous item, wrapping.
+    pub(crate) const fn completion_prev(&mut self) {
+        if let Some(completion) = &mut self.completion {
+            let count = completion.items.len();
+            if count > 0 {
+                completion.selected = (completion.selected + count - 1) % count;
+            }
+        }
+    }
+
+    /// Closes the completion popup, leaving the buffer untouched.
+    pub(crate) fn completion_dismiss(&mut self) {
+        self.completion = None;
+    }
+
+    /// Applies the selected item's text edit to its buffer and closes.
+    pub(crate) fn completion_accept(&mut self) {
+        let Some(completion) = self.completion.take() else {
+            return;
+        };
+        let Some(item) = completion.items.get(completion.selected) else {
+            return;
+        };
+        let Some(text) = item.new_text.clone() else {
+            return;
+        };
+        let buffer_idx = completion.buffer_idx;
+        let Some(buffer) = self.buffers.get(buffer_idx) else {
+            return;
+        };
+        // The char-index replacement range, from the textEdit (UTF-16 cols).
+        let range = if let Some(((s_line, s_col), (e_line, e_col))) = item.range {
+            let s_text = buffer.line_text(s_line);
+            let e_text = buffer.line_text(e_line);
+            let start = buffer.line_start(s_line) + crate::lsp::utf16_col_to_char(&s_text, s_col);
+            let end = buffer.line_start(e_line) + crate::lsp::utf16_col_to_char(&e_text, e_col);
+            Some((start, end))
+        } else {
+            // No range: insert at the cursor.
+            Some((buffer.cursor, buffer.cursor))
+        };
+        let Some((start, end)) = range else {
+            return;
+        };
+        if let Some(buffer) = self.buffers.get_mut(buffer_idx) {
+            buffer.replace(start, end, &text);
+            buffer.cursor = start.saturating_add(text.chars().count());
+        }
         self.ensure_visible();
     }
 

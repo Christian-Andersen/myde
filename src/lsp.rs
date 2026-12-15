@@ -20,9 +20,15 @@ use std::thread;
 /// An incoming message from a server, classified by the reader thread.
 #[derive(Debug)]
 pub(crate) enum Incoming {
-    /// A reply to one of our requests. The payload is consumed by the
-    /// features that issue requests (completion, references, ...).
-    Response,
+    /// A reply to one of our requests. `error` is `None` on success.
+    Response {
+        /// The id we sent with the request.
+        id: i64,
+        /// The result payload, when the call succeeded.
+        result: Option<Value>,
+        /// The error payload, when the call failed.
+        error: Option<Value>,
+    },
     /// A server-initiated request that expects a reply from us.
     Request {
         /// The id the server assigned.
@@ -239,7 +245,11 @@ fn classify(message: &Value) -> Incoming {
             id,
             method: String::from(method),
         },
-        (Some(_), None) => Incoming::Response,
+        (Some(id), None) => Incoming::Response {
+            id,
+            result: message.get("result").cloned(),
+            error: message.get("error").cloned(),
+        },
         (None, _) => Incoming::Notification {
             method: method.map_or_else(String::new, String::from),
             params: message.get("params").cloned().unwrap_or(Value::Null),
@@ -340,7 +350,7 @@ pub(crate) struct Diagnostic {
 }
 
 /// Converts a UTF-16 code-unit column to a char column within `line`.
-fn utf16_col_to_char(line: &str, target: usize) -> usize {
+pub(crate) fn utf16_col_to_char(line: &str, target: usize) -> usize {
     let mut units = 0;
     for (idx, c) in line.chars().enumerate() {
         if units >= target {
@@ -349,6 +359,11 @@ fn utf16_col_to_char(line: &str, target: usize) -> usize {
         units += c.len_utf16();
     }
     line.chars().count()
+}
+
+/// Converts a char column to a UTF-16 code-unit column within `line`.
+pub(crate) fn char_to_utf16_col(line: &str, char_col: usize) -> usize {
+    line.chars().take(char_col).map(char::len_utf16).sum()
 }
 
 /// Renders an LSP `code` (string or number) as a string.
@@ -440,6 +455,85 @@ pub(crate) fn parse_diagnostics(
     out
 }
 
+/// One completion candidate from a server.
+#[derive(Clone, Debug)]
+pub(crate) struct CompletionItem {
+    /// The primary text shown in the popup.
+    pub(crate) label: String,
+    /// Secondary text (e.g. a function signature).
+    pub(crate) detail: Option<String>,
+    /// An LSP `CompletionItemKind`, if provided.
+    pub(crate) kind: Option<u8>,
+    /// Text to insert: `textEdit.newText`, else `insertText`.
+    pub(crate) new_text: Option<String>,
+    /// The range `textEdit` replaces, as `((line, utf16col), (line, utf16col))`.
+    pub(crate) range: Option<((usize, usize), (usize, usize))>,
+}
+
+/// Parses a `textDocument/completion` result — either a bare item array or a
+/// `CompletionList` — into completion items.
+pub(crate) fn parse_completions(result: &Value) -> Vec<CompletionItem> {
+    let items: Vec<&Value> = match result {
+        Value::Array(array) => array.iter().collect(),
+        Value::Object(_) => result
+            .get("items")
+            .and_then(Value::as_array)
+            .map_or_else(Vec::new, |array| array.iter().collect()),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Vec::new(),
+    };
+    items
+        .iter()
+        .filter_map(|item| parse_completion_item(item))
+        .collect()
+}
+
+/// Parses one completion item; a `label` is required.
+fn parse_completion_item(item: &Value) -> Option<CompletionItem> {
+    let label = item.get("label").and_then(Value::as_str)?.to_owned();
+    let detail = item.get("detail").and_then(Value::as_str).map(String::from);
+    let kind = item
+        .get("kind")
+        .and_then(Value::as_u64)
+        .and_then(|value| u8::try_from(value).ok());
+    // `textEdit.newText` wins, falling back to `insertText`.
+    let edit = item.get("textEdit");
+    let new_text = edit
+        .and_then(|e| e.get("newText"))
+        .and_then(Value::as_str)
+        .map(String::from)
+        .or_else(|| {
+            item.get("insertText")
+                .and_then(Value::as_str)
+                .map(String::from)
+        });
+    let range = edit.and_then(|e| parse_edit_range(e.get("range")));
+    Some(CompletionItem {
+        label,
+        detail,
+        kind,
+        new_text,
+        range,
+    })
+}
+
+/// Parses an LSP range into `((line, utf16col), (line, utf16col))`.
+fn parse_edit_range(range: Option<&Value>) -> Option<((usize, usize), (usize, usize))> {
+    let range = range?;
+    let start = range.get("start")?;
+    let end = range.get("end")?;
+    Some((lsp_point(start), lsp_point(end)))
+}
+
+/// Reads one LSP `{line, character}` position.
+fn lsp_point(point: &Value) -> (usize, usize) {
+    let line = point.get("line").and_then(Value::as_u64).unwrap_or(0);
+    let character = point.get("character").and_then(Value::as_u64).unwrap_or(0);
+    (
+        usize::try_from(line).unwrap_or(0),
+        usize::try_from(character).unwrap_or(0),
+    )
+}
+
 /// One running LSP server: its transport plus per-language bookkeeping.
 #[derive(Debug)]
 pub(crate) struct LspClient {
@@ -519,6 +613,17 @@ impl LspClient {
             }),
         );
     }
+
+    /// Sends `textDocument/completion` at a UTF-16 position and returns the
+    /// request id its reply will carry.
+    pub(crate) fn request_completion(&mut self, uri: &str, line: usize, col16: usize) -> i64 {
+        let params = serde_json::json!({
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": col16},
+            "context": {"triggerKind": 1},
+        });
+        self.transport.request("textDocument/completion", &params)
+    }
 }
 
 /// Maps a myde language name to an LSP `languageId`.
@@ -582,7 +687,7 @@ mod tests {
     #[test]
     fn classify_response_notification_request() {
         let response = classify(&serde_json::json!({"jsonrpc": "2.0", "id": 3, "result": null}));
-        assert!(matches!(response, Incoming::Response));
+        assert!(matches!(response, Incoming::Response { id: 3, .. }));
 
         let notification = classify(&serde_json::json!({
             "jsonrpc": "2.0",
@@ -646,5 +751,74 @@ mod tests {
         let a = server.request("x", &Value::Null);
         let b = server.request("y", &Value::Null);
         assert_eq!(b, a.saturating_add(1));
+    }
+
+    #[test]
+    fn response_classifies_with_payload() {
+        let message = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": {"items": []},
+        });
+        let classified = classify(&message);
+        assert!(matches!(classified, Incoming::Response { id: 7, .. }));
+        let items = match classified {
+            Incoming::Response { result, .. } => result.and_then(|r| r.get("items").cloned()),
+            Incoming::Request { .. } | Incoming::Notification { .. } | Incoming::Exited => None,
+        };
+        assert_eq!(items, Some(Value::Array(Vec::new())));
+    }
+
+    #[test]
+    fn utf16_round_trip() {
+        // Only astral chars cost two UTF-16 units: a=1, é=1, 😀=2, z=1.
+        let line = "aé😀z";
+        assert_eq!(char_to_utf16_col(line, 0), 0);
+        assert_eq!(char_to_utf16_col(line, 2), 2);
+        assert_eq!(char_to_utf16_col(line, 3), 4);
+        assert_eq!(char_to_utf16_col(line, 4), 5);
+        // A unit column inside an astral char resolves to the next char.
+        assert_eq!(utf16_col_to_char(line, 2), 2);
+        assert_eq!(utf16_col_to_char(line, 3), 3);
+        assert_eq!(utf16_col_to_char(line, 4), 3);
+        assert_eq!(utf16_col_to_char(line, 5), 4);
+        // Clamping past the end lands on the last char column.
+        assert_eq!(utf16_col_to_char(line, 99), 4);
+    }
+
+    #[test]
+    fn parse_completions_handles_both_shapes() {
+        // A CompletionList.
+        let list = serde_json::json!({
+            "isIncomplete": false,
+            "items": [
+                {
+                    "label": "main",
+                    "kind": 3,
+                    "detail": "fn()",
+                    "textEdit": {
+                        "range": {
+                            "start": {"line": 1, "character": 4},
+                            "end": {"line": 1, "character": 6},
+                        },
+                        "newText": "main",
+                    },
+                },
+                {"label": "x", "insertText": "xx"},
+                {"kind": 1},
+            ],
+        });
+        let items = parse_completions(&list);
+        assert_eq!(items.len(), 2, "label-less items are dropped");
+        assert_eq!(items.first().map_or("", |i| i.label.as_str()), "main");
+        assert_eq!(items.first().and_then(|i| i.range), Some(((1, 4), (1, 6))));
+        assert_eq!(items.get(1).and_then(|i| i.new_text.as_deref()), Some("xx"));
+
+        // A bare array.
+        let array = serde_json::json!([{"label": "a"}]);
+        assert_eq!(parse_completions(&array).len(), 1);
+
+        // Null and other shapes yield nothing.
+        assert!(parse_completions(&Value::Null).is_empty());
     }
 }

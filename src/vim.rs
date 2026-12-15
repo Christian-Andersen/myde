@@ -657,6 +657,17 @@ fn handle_window_key(ed: &mut Editor, key: KeyPress) {
 
 fn handle_insert(ed: &mut Editor, key: KeyPress) {
     let ctrl = key.mods.contains(Mods::CTRL);
+    // While the completion popup is open it takes key precedence; a key it
+    // does not consume dismisses the popup and falls through to insertion.
+    if ed.completion.is_some() && completion_key(ed, key) {
+        return;
+    }
+    // C-Space (crossterm parses NUL as Ctrl+Space) or C-n asks the server
+    // for completions.
+    if key.key == Key::Null || (ctrl && matches!(key.key, Key::Char(' ' | 'n'))) {
+        ed.request_completion();
+        return;
+    }
     if key.key == Key::Esc {
         finish_insert(ed);
         return;
@@ -691,6 +702,38 @@ fn handle_insert(ed: &mut Editor, key: KeyPress) {
         | Key::F(_)
         | Key::Null => {}
     }
+}
+
+/// Handles a key while the completion popup is open. Returns true when the
+/// key was consumed; false means the popup was dismissed and the key should
+/// fall through to normal insert handling.
+fn completion_key(ed: &mut Editor, key: KeyPress) -> bool {
+    let ctrl = key.mods.contains(Mods::CTRL);
+    let is_tab = key.key == Key::Tab;
+    let next = (is_tab && !key.mods.contains(Mods::SHIFT))
+        || key.key == Key::Down
+        || (ctrl && key.key == Key::Char('n'));
+    if next {
+        ed.completion_next();
+        return true;
+    }
+    let prev = (is_tab && key.mods.contains(Mods::SHIFT))
+        || key.key == Key::Up
+        || (ctrl && key.key == Key::Char('p'));
+    if prev {
+        ed.completion_prev();
+        return true;
+    }
+    if key.key == Key::Enter || (ctrl && key.key == Key::Char('y')) {
+        ed.completion_accept();
+        return true;
+    }
+    if key.key == Key::Esc || (ctrl && matches!(key.key, Key::Char('g' | 'e'))) {
+        ed.completion_dismiss();
+        return true;
+    }
+    ed.completion_dismiss();
+    false
 }
 
 fn handle_visual(ed: &mut Editor, key: KeyPress) {

@@ -26,32 +26,168 @@ pub(crate) fn render(ed: &Editor, size: Size) -> Screen {
     if let Some(root) = &ed.root {
         root.rects(ed.content_rect(), &mut rects);
     }
+    let mut active_rect = None;
+    let mut cursor = None;
     for (id, rect) in rects {
         if rect.width <= 1 || rect.height == 0 {
             continue;
         }
-        render_pane(ed, id, rect, &mut screen);
+        let position = render_pane(ed, id, rect, &mut screen);
+        if id == ed.active {
+            active_rect = Some(rect);
+            cursor = position;
+        }
     }
+    draw_completion(ed, active_rect, cursor, &mut screen);
     draw_minibuffer(ed, &mut screen);
     screen
 }
 
+/// Maximum rows the completion popup shows before scrolling.
+const COMPLETION_MAX_ROWS: usize = 10;
+
+/// Draws the completion popup below the cursor (above it when there is no
+/// room below). `rect`/`cursor` come from the active pane; the popup only
+/// shows when the active pane is the buffer the completion belongs to.
+fn draw_completion(ed: &Editor, rect: Option<Rect>, cursor: Option<Position>, screen: &mut Screen) {
+    let Some(completion) = ed.completion.as_ref() else {
+        return;
+    };
+    let Some((rect, cursor)) = rect.zip(cursor) else {
+        return;
+    };
+    let Some(leaf) = ed.root.as_ref().and_then(|root| root.find(ed.active)) else {
+        return;
+    };
+    if leaf.terminal.is_some() || leaf.buffer != completion.buffer_idx {
+        return;
+    }
+    let items = &completion.items;
+    if items.is_empty() {
+        return;
+    }
+
+    let theme = ed.config.theme;
+    let visible = items.len().min(COMPLETION_MAX_ROWS);
+    let start = completion.selected.min(items.len().saturating_sub(visible));
+
+    // Width: one space of padding per side, a kind column when any item has
+    // a kind, the widest label, and the widest detail when any has one.
+    let kind_col = usize::from(items.iter().any(|item| item.kind.is_some()));
+    let label_width = items
+        .iter()
+        .map(|item| UnicodeWidthStr::width(item.label.as_str()))
+        .max()
+        .unwrap_or(0);
+    let detail_width = items
+        .iter()
+        .filter_map(|item| item.detail.as_deref())
+        .map(UnicodeWidthStr::width)
+        .max()
+        .unwrap_or(0);
+    let wanted = label_width
+        .saturating_add(2)
+        .saturating_add(3 * kind_col)
+        .saturating_add(usize::from(detail_width > 0).saturating_mul(detail_width + 2));
+    let width = u16::try_from(wanted).unwrap_or(u16::MAX).min(rect.width);
+    if width < 4 {
+        return;
+    }
+    let height = u16::try_from(visible).unwrap_or(u16::MAX);
+
+    // Below the cursor when it fits above the status line, otherwise above
+    // the cursor; never above the pane's top edge.
+    let status_height = u16::from(rect.height >= 2);
+    let content_bottom = rect.bottom().saturating_sub(status_height);
+    let mut y = cursor.y.saturating_add(1);
+    if y.saturating_add(height) > content_bottom {
+        y = cursor.y.saturating_sub(height);
+    }
+    let y = y.max(rect.y);
+    let x = cursor.x.min(rect.right().saturating_sub(width));
+
+    for (offset, item) in items.iter().skip(start).take(visible).enumerate() {
+        let row_y = y.saturating_add(u16::try_from(offset).unwrap_or(u16::MAX));
+        let is_selected = start + offset == completion.selected;
+        let style = if is_selected {
+            theme.popup_selected
+        } else {
+            theme.popup
+        };
+        screen.fill(Rect::new(x, row_y, width, 1), style);
+        let hint_style = if is_selected {
+            crate::screen::Style {
+                fg: theme.hint.fg,
+                bg: theme.popup_selected.bg,
+                attrs: theme.hint.attrs,
+            }
+        } else {
+            theme.hint
+        };
+        let mut text_x = x.saturating_add(1);
+        if let Some(kind) = item.kind {
+            screen.draw_str(text_x, row_y, x + width, kind_abbrev(kind), hint_style);
+            text_x = text_x.saturating_add(3);
+        }
+        let after = screen.draw_str(text_x, row_y, x + width, &item.label, style);
+        if let Some(detail) = item.detail.as_deref() {
+            let detail_w = u16::try_from(UnicodeWidthStr::width(detail)).unwrap_or(u16::MAX);
+            let detail_x = (x + width).saturating_sub(detail_w.saturating_add(1));
+            if after < detail_x {
+                screen.draw_str(detail_x, row_y, x + width, detail, hint_style);
+            }
+        }
+    }
+}
+
+/// Two-letter abbreviation for an LSP `CompletionItemKind`.
+const fn kind_abbrev(kind: u8) -> &'static str {
+    match kind {
+        1 => "tx",
+        2 => "mt",
+        3 => "fn",
+        4 => "ct",
+        5 => "fd",
+        6 => "va",
+        7 => "cl",
+        8 => "if",
+        9 => "md",
+        10 => "pr",
+        11 => "un",
+        12 => "vl",
+        13 => "en",
+        14 => "kw",
+        15 => "sn",
+        16 => "co",
+        17 => "fi",
+        18 => "rf",
+        19 => "fo",
+        20 => "em",
+        21 => "cn",
+        22 => "st",
+        23 => "ev",
+        24 => "op",
+        25 => "tp",
+        _ => "??",
+    }
+}
+
+/// Renders one pane and returns the cursor cell when the pane is the active
+/// buffer pane; the completion popup anchors to that cell.
 #[allow(
     clippy::too_many_lines,
     reason = "terminal and buffer rendering share this function"
 )]
-fn render_pane(ed: &Editor, id: u64, rect: Rect, screen: &mut Screen) {
+fn render_pane(ed: &Editor, id: u64, rect: Rect, screen: &mut Screen) -> Option<Position> {
     let theme = ed.config.theme;
     let active = id == ed.active;
-    let Some(leaf) = ed.root.as_ref().and_then(|root| root.find(id)).copied() else {
-        return;
-    };
+    let leaf = ed.root.as_ref().and_then(|root| root.find(id)).copied()?;
 
     // Terminal pane: render the terminal grid.
     if let Some(term_idx) = leaf.terminal {
         let Some(terminal) = ed.terminals.get(term_idx) else {
             screen.fill(rect, theme.error);
-            return;
+            return None;
         };
 
         let status_height = u16::from(rect.height >= 2);
@@ -113,12 +249,12 @@ fn render_pane(ed: &Editor, id: u64, rect: Rect, screen: &mut Screen) {
                 screen.draw_str(x, y, rect.right(), &mode, mode_style(ed.mode, &theme));
             }
         }
-        return;
+        return None;
     }
 
     let Some(buffer) = ed.buffers.get(leaf.buffer) else {
         screen.fill(rect, theme.error);
-        return;
+        return None;
     };
 
     let status_height = u16::from(rect.height >= 2);
@@ -195,25 +331,25 @@ fn render_pane(ed: &Editor, id: u64, rect: Rect, screen: &mut Screen) {
         draw_status(ed, buffer, rect, active, screen);
     }
 
-    if active {
-        let (cursor_seg, column) = layout::row_of(
-            buffer,
-            cursor_line,
-            buffer.cursor,
-            text_width,
-            ed.config.options.wrap,
-        );
-        if let Some(index) = rows
-            .iter()
-            .position(|row| row.line == cursor_line && row.seg == cursor_seg)
-        {
-            let y = rect
-                .y
-                .saturating_add(u16::try_from(index).unwrap_or(u16::MAX));
-            let x = text_x.saturating_add(column.min(text_width.saturating_sub(1)));
-            screen.set_cursor(Some(Position { x, y }));
-        }
+    if !active {
+        return None;
     }
+    let (cursor_seg, column) = layout::row_of(
+        buffer,
+        cursor_line,
+        buffer.cursor,
+        text_width,
+        ed.config.options.wrap,
+    );
+    let index = rows
+        .iter()
+        .position(|row| row.line == cursor_line && row.seg == cursor_seg)?;
+    let y = rect
+        .y
+        .saturating_add(u16::try_from(index).unwrap_or(u16::MAX));
+    let x = text_x.saturating_add(column.min(text_width.saturating_sub(1)));
+    screen.set_cursor(Some(Position { x, y }));
+    Some(Position { x, y })
 }
 
 /// Draws one visual row and returns the x position after its last cell.
