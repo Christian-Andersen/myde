@@ -840,7 +840,28 @@ impl Editor {
         );
     }
 
-    /// `:git`: shows the porcelain status of the repository containing the
+    /// `:git` and its subcommands: status is the default, `diff [path]`
+    /// shows the unified diff of the unstaged changes.
+    fn run_git(&mut self, tail: &str) {
+        let tail = tail.trim();
+        let (command, rest) = tail
+            .find(char::is_whitespace)
+            .map_or((tail, ""), |index| tail.split_at(index));
+        match command {
+            "" => self.show_git_status(),
+            "diff" => {
+                let path = rest.trim();
+                if path.is_empty() {
+                    self.show_git_diff(None);
+                } else {
+                    self.show_git_diff(Some(Path::new(path)));
+                }
+            }
+            other => self.message_error(format!("git: unknown subcommand: {other}")),
+        }
+    }
+
+    /// `:git status`: the porcelain status of the repository containing the
     /// cwd as a list buffer; Enter on a line opens the file it names.
     fn show_git_status(&mut self) {
         let root = match std::env::current_dir() {
@@ -875,6 +896,41 @@ impl Editor {
         }
         let count = entries.len();
         self.show_list("git", &text, targets, format!("git: {count} changes"));
+    }
+
+    /// `:git diff [path]`: the unified diff of the unstaged changes, as a
+    /// buffer for reading; the lines are not jump targets.
+    fn show_git_diff(&mut self, path: Option<&Path>) {
+        let root = match std::env::current_dir() {
+            Ok(root) => root,
+            Err(error) => {
+                self.message_error(format!("git: {error}"));
+                return;
+            }
+        };
+        let files = match crate::git::diff(&root, path) {
+            Ok(files) => files,
+            Err(message) => {
+                self.message_error(message);
+                return;
+            }
+        };
+        if files.is_empty() {
+            self.message_info("git diff: no unstaged changes");
+            return;
+        }
+        let mut text = String::new();
+        for file in &files {
+            // Each rendered file already ends with a newline.
+            text.push_str(file);
+        }
+        let count = files.len();
+        self.show_list(
+            "git-diff",
+            &text,
+            Vec::new(),
+            format!("git diff: {count} files changed"),
+        );
     }
 
     /// Creates a list buffer from `text` with one jump target per line,
@@ -1102,7 +1158,7 @@ impl Editor {
             "term" | "terminal" => self.spawn_terminal(),
             "symbols" | "sym" => self.request_symbols(),
             "grep" => self.start_grep(tail),
-            "git" => self.show_git_status(),
+            "git" => self.run_git(tail),
             "set" => self.apply_set(&arguments),
             "cd" => match arguments.first() {
                 Some(path) => match std::env::set_current_dir(path) {
