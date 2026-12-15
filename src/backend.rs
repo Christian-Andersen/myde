@@ -148,6 +148,14 @@ fn spawn_input(sender: Sender<InputEvent>) -> io::Result<()> {
 pub(crate) fn run(args: &Args) -> io::Result<ExitCode> {
     let mut backend = Tui::new()?;
     let mut editor = Editor::new(args);
+    // Adopt the real terminal size before anything is laid out, so a workspace
+    // terminal spawns at the right grid.
+    editor.resize(backend.size());
+    // No files on the command line: a terminal workspace (tmux replacement)
+    // is the first thing on screen, in terminal mode and ready to type.
+    if args.files.is_empty() {
+        editor.init_workspace_terminal();
+    }
     let mut code = 0_u8;
     loop {
         editor.resize(backend.size());

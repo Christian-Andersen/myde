@@ -192,7 +192,10 @@ impl Editor {
 
         // Terminal mode: all keys go to the pty except C-\ which returns to Normal.
         if self.mode == Mode::Terminal {
-            if key == KeyPress::ctrl(Key::Char('\\')) {
+            // C-\ sends byte 0x1C. crossterm's parser maps 0x1C..=0x1F onto
+            // '4'..='7' with CTRL (see crossterm parse.rs), so the event we
+            // actually receive for C-\ is Ctrl+4, not Ctrl+backslash.
+            if key == KeyPress::ctrl(Key::Char('4')) {
                 self.mode = Mode::Normal;
                 return;
             }
@@ -205,6 +208,25 @@ impl Editor {
                 pty.write(&bytes);
             }
             return;
+        }
+
+        // A terminal leaf in Normal mode is a read-only scrollback view: there
+        // is no text buffer to edit, so vim motions and operators do not apply.
+        // Window commands (C-w and their follow-up), the ex prompt (`:`), and
+        // the palette (M-x) are still meaningful; scrollback navigation and `i`
+        // (back to terminal mode) are handled here; every other key is ignored.
+        if self.mode == Mode::Normal && self.leaf().is_some_and(|leaf| leaf.terminal.is_some()) {
+            let window_followup = self.pending == Some(Pending::Window);
+            let global = window_followup
+                || (key.mods.contains(Mods::CTRL) && key.key == Key::Char('w'))
+                || key.key == Key::Char(':')
+                || (key.mods.contains(Mods::ALT) && key.key == Key::Char('x'));
+            if !global {
+                if self.terminal_nav(key) {
+                    self.ensure_visible();
+                }
+                return;
+            }
         }
 
         if !matches!(self.mode, Mode::Insert | Mode::Replace) {
@@ -220,6 +242,48 @@ impl Editor {
         }
         vim::handle(self, key);
         self.ensure_visible();
+    }
+
+    /// Consumes scrollback-navigation and mode-entry keys when the active
+    /// leaf is a terminal in Normal mode. Returns true if the key was used.
+    fn terminal_nav(&mut self, key: KeyPress) -> bool {
+        let Some(term_idx) = self.leaf().and_then(|leaf| leaf.terminal) else {
+            return false;
+        };
+        // Only bare keys navigate; Ctrl/Alt combinations belong to vim.
+        if key.mods.contains(Mods::CTRL.with(Mods::ALT)) {
+            return false;
+        }
+        let page = self.page_lines();
+        if key.key == Key::PageUp {
+            if let Some(term) = self.terminals.get_mut(term_idx) {
+                term.scroll_up(page);
+            }
+            return true;
+        }
+        if key.key == Key::PageDown {
+            if let Some(term) = self.terminals.get_mut(term_idx) {
+                term.scroll_down(page);
+            }
+            return true;
+        }
+        if key.key == Key::Char('g') {
+            if let Some(term) = self.terminals.get_mut(term_idx) {
+                term.scroll_to_top();
+            }
+            return true;
+        }
+        if key.key == Key::Char('G') && key.mods.contains(Mods::SHIFT) {
+            if let Some(term) = self.terminals.get_mut(term_idx) {
+                term.scroll_to_bottom();
+            }
+            return true;
+        }
+        if key.key == Key::Char('i') {
+            self.mode = Mode::Terminal;
+            return true;
+        }
+        false
     }
 
     pub(crate) fn handle_paste(&mut self, text: &str) {
@@ -275,17 +339,22 @@ impl Editor {
                             }
                         }
                     }
-                    crate::pty::TermEvent::Exited(code) => {
-                        // Child exited. We could update the status line here.
-                        let _ = code;
+                    crate::pty::TermEvent::Exited(_code) => {
+                        pty.mark_exited();
                     }
                 }
+            }
+            // Secondary exit check: the reader's EOF event is authoritative,
+            // but polling catches a child that outlives the reader thread.
+            if !pty.is_exited() && pty.try_wait().is_some() {
+                pty.mark_exited();
             }
         }
     }
 
     pub(crate) fn resize(&mut self, size: Size) {
         self.size = size;
+        self.sync_terminal_sizes();
         self.ensure_visible();
     }
 
@@ -879,21 +948,44 @@ impl Editor {
         self.ensure_visible();
     }
 
-    /// Spawns a new terminal pane with a shell.
+    /// The grid size (rows, cols) a terminal pane of `leaf_id` should use:
+    /// the pane rect minus its one-row status line.
+    fn terminal_grid_size(&self, leaf_id: u64) -> (u16, u16) {
+        let fallback = self.content_rect();
+        let rect = self.pane_rect(leaf_id).unwrap_or(fallback);
+        let status = u16::from(rect.height >= 2);
+        let rows = rect.height.saturating_sub(status).max(1);
+        let cols = rect.width.max(1);
+        (rows, cols)
+    }
+
+    /// Spawns a shell in a new pane split from the active leaf (`:term`).
     fn spawn_terminal(&mut self) {
         let Some(leaf) = self.leaf() else {
             return;
         };
+        let id = self.next_pane;
+        self.next_pane += 1;
+        let new_leaf = Leaf {
+            id,
+            buffer: leaf.buffer,
+            terminal: None,
+            top_line: 0,
+            top_seg: 0,
+            desired: None,
+        };
+        if let Some(root) = self.root.as_mut() {
+            root.split(leaf.id, new_leaf, Split::Rows);
+        }
+        self.active = id;
+        self.ensure_visible();
+        self.attach_terminal(id);
+    }
 
-        // Calculate terminal size (pane height minus 1 for status line).
-        let size = self.size;
-        let rows = size.height.saturating_sub(1).max(1);
-        let cols = size.width.max(1);
-
-        // Create the terminal model.
-        let terminal = crate::term::Terminal::new(cols, rows);
-
-        // Spawn the PTY with the user's shell.
+    /// Spawns a shell and binds it to the existing leaf `leaf_id`, entering
+    /// terminal mode on success.
+    fn attach_terminal(&mut self, leaf_id: u64) {
+        let (rows, cols) = self.terminal_grid_size(leaf_id);
         let shell = std::env::var("SHELL").unwrap_or_else(|_| String::from("/bin/sh"));
         let mut cmd = portable_pty::CommandBuilder::new(&shell);
         cmd.env("TERM", "xterm-256color");
@@ -901,35 +993,49 @@ impl Editor {
         match crate::pty::PtyChild::spawn(cmd, rows, cols) {
             Ok(pty) => {
                 let term_idx = self.terminals.len();
-                let pty_idx = self.ptys.len();
-
-                self.terminals.push(terminal);
+                self.terminals.push(crate::term::Terminal::new(cols, rows));
                 self.ptys.push(pty);
-
-                // Create a new leaf with the terminal index.
-                let id = self.next_pane;
-                self.next_pane += 1;
-                let new_leaf = Leaf {
-                    id,
-                    buffer: leaf.buffer,
-                    terminal: Some(term_idx),
-                    top_line: 0,
-                    top_seg: 0,
-                    desired: None,
-                };
-
-                if let Some(root) = self.root.as_mut() {
-                    root.split(leaf.id, new_leaf, Split::Rows);
+                if let Some(root) = self.root.as_mut()
+                    && let Some(leaf) = root.find_mut(leaf_id)
+                {
+                    leaf.terminal = Some(term_idx);
                 }
-                self.active = id;
-                self.ensure_visible();
-
-                // Enter terminal mode.
                 self.mode = Mode::Terminal;
-                let _ = pty_idx; // Suppress unused variable warning.
             }
             Err(error) => {
                 self.message_error(format!("terminal: {error}"));
+            }
+        }
+    }
+
+    /// Workspace launch with no files: turn the root pane into a terminal
+    /// (tmux-replacement behaviour — the shell is what you land in).
+    pub(crate) fn init_workspace_terminal(&mut self) {
+        let Some(root_leaf) = self
+            .root
+            .as_ref()
+            .and_then(|root| root.leaves().first().copied())
+        else {
+            return;
+        };
+        self.attach_terminal(root_leaf.id);
+    }
+
+    /// Re-syncs every terminal pane's grid and pty to its current pane size.
+    fn sync_terminal_sizes(&mut self) {
+        let targets: Vec<(usize, u64)> = self.root.as_ref().map_or_else(Vec::new, |root| {
+            root.leaves()
+                .iter()
+                .filter_map(|leaf| leaf.terminal.map(|idx| (idx, leaf.id)))
+                .collect()
+        });
+        for (idx, leaf_id) in targets {
+            let (rows, cols) = self.terminal_grid_size(leaf_id);
+            if let Some(terminal) = self.terminals.get_mut(idx) {
+                terminal.resize(cols, rows);
+            }
+            if let Some(pty) = self.ptys.get_mut(idx) {
+                pty.resize(rows, cols);
             }
         }
     }

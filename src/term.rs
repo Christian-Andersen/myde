@@ -277,10 +277,6 @@ impl Terminal {
     }
 
     /// Scrolls the viewport up (into the scrollback) by `n` rows.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "reserved for future scrollback navigation")
-    )]
     pub(crate) fn scroll_up(&mut self, n: usize) {
         let limit = self
             .total_lines()
@@ -289,24 +285,16 @@ impl Terminal {
     }
 
     /// Scrolls the viewport down (towards the live bottom) by `n` rows.
-    // Reserved for future scrollback navigation.
-    #[allow(dead_code)]
     pub(crate) const fn scroll_down(&mut self, n: usize) {
         self.scroll = self.scroll.saturating_sub(n);
     }
 
     /// Follows the live bottom again.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "reserved for future scrollback navigation")
-    )]
     pub(crate) const fn scroll_to_bottom(&mut self) {
         self.scroll = 0;
     }
 
     /// Jumps to the oldest line still available.
-    // Reserved for future scrollback navigation.
-    #[allow(dead_code)]
     pub(crate) fn scroll_to_top(&mut self) {
         let limit = self
             .total_lines()
@@ -316,10 +304,6 @@ impl Terminal {
 
     /// Resizes the grid, keeping the bottom-aligned content. Overflowing rows
     /// on a shrink move into the scrollback, matching a real terminal.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "reserved for future pane resize handling")
-    )]
     pub(crate) fn resize(&mut self, width: u16, height: u16) {
         let width = width.max(1);
         let height = height.max(1);
@@ -364,10 +348,6 @@ impl Terminal {
     }
 
     /// The number of lines the scrollback plus the grid can show.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "reserved for future scrollback navigation")
-    )]
     fn total_lines(&self) -> usize {
         self.history.len().saturating_add(self.grid().len())
     }

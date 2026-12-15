@@ -81,21 +81,37 @@ fn render_pane(ed: &Editor, id: u64, rect: Rect, screen: &mut Screen) {
             }
         }
 
-        // Status line.
+        // Status line: title/cwd on the left, editing mode on the right (the
+        // mode is what tells you TERMINAL vs NORMAL-scrollback at a glance).
         if status_height > 0 {
             let y = rect.y.saturating_add(content_height);
-            let status = terminal
-                .title()
-                .or_else(|| terminal.cwd())
-                .unwrap_or("terminal");
-            let label = format!(" {status} ");
+            let exited = ed
+                .ptys
+                .get(term_idx)
+                .is_some_and(crate::pty::PtyChild::is_exited);
+            let status = if exited {
+                "[exited]".to_owned()
+            } else {
+                terminal
+                    .title()
+                    .or_else(|| terminal.cwd())
+                    .unwrap_or("terminal")
+                    .to_owned()
+            };
             let style = if active {
                 theme.status_active
             } else {
                 theme.status
             };
             screen.fill(Rect::new(rect.x, y, rect.width, 1), style);
-            screen.draw_str(rect.x, y, rect.right(), &label, style);
+            screen.draw_str(rect.x, y, rect.right(), &format!(" {status} "), style);
+            if active {
+                let mode = format!(" {} ", ed.mode.label());
+                let width =
+                    u16::try_from(UnicodeWidthStr::width(mode.as_str())).unwrap_or(u16::MAX);
+                let x = rect.right().saturating_sub(width).max(rect.x);
+                screen.draw_str(x, y, rect.right(), &mode, mode_style(ed.mode, &theme));
+            }
         }
         return;
     }

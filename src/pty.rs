@@ -30,7 +30,6 @@ pub(crate) enum TermEvent {
 /// Drop this to kill the child and close the pty.
 pub(crate) struct PtyChild {
     /// The pty master for resize and I/O.
-    #[expect(dead_code, reason = "master is held to keep the pty alive")]
     master: Box<dyn MasterPty + Send>,
     /// The child process handle.
     child: Box<dyn Child + Send>,
@@ -38,6 +37,11 @@ pub(crate) struct PtyChild {
     rx: Receiver<TermEvent>,
     /// Sender to the writer thread (dropping this sends EOF to the child).
     writer_tx: Sender<Vec<u8>>,
+    /// The last size signalled to the pty, so redundant resizes are skipped.
+    rows: u16,
+    cols: u16,
+    /// Set once the child has been observed to exit.
+    exited: bool,
 }
 
 impl fmt::Debug for PtyChild {
@@ -119,6 +123,9 @@ impl PtyChild {
             child,
             rx: event_rx,
             writer_tx,
+            rows,
+            cols,
+            exited: false,
         })
     }
 
@@ -129,7 +136,6 @@ impl PtyChild {
     }
 
     /// Tries to wait for the child to exit, returning the exit code if done.
-    #[expect(dead_code, reason = "reserved for future terminal pane lifecycle")]
     pub(crate) fn try_wait(&mut self) -> Option<i32> {
         match self.child.try_wait() {
             Ok(Some(status)) => Some(i32::try_from(status.exit_code()).unwrap_or(-1)),
@@ -143,9 +149,13 @@ impl PtyChild {
         drop(self.child.kill());
     }
 
-    /// Resizes the pty.
-    #[expect(dead_code, reason = "reserved for future pane resize handling")]
-    pub(crate) fn resize(&self, rows: u16, cols: u16) {
+    /// Resizes the pty, skipping the signal when the size is unchanged.
+    pub(crate) fn resize(&mut self, rows: u16, cols: u16) {
+        if self.rows == rows && self.cols == cols {
+            return;
+        }
+        self.rows = rows;
+        self.cols = cols;
         // Ignore errors: the pty may have been closed.
         drop(self.master.resize(PtySize {
             rows,
@@ -153,6 +163,16 @@ impl PtyChild {
             pixel_width: 0,
             pixel_height: 0,
         }));
+    }
+
+    /// True once the child has been observed to exit.
+    pub(crate) const fn is_exited(&self) -> bool {
+        self.exited
+    }
+
+    /// Records that the child exited.
+    pub(crate) const fn mark_exited(&mut self) {
+        self.exited = true;
     }
 
     /// Receives the next event from the reader thread.
