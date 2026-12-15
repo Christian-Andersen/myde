@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 compact_str = "0.10"
 crossterm = "0.29"
+ignore = "0.4.35"
 portable-pty = "0.9.0"
 ropey = "1.6"
 serde_json = "1"

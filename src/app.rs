@@ -12,6 +12,7 @@ use crate::view::{Leaf, Node, Split};
 use crate::vim::{self, FindState, Mode, Pending, Recording, Registers};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 /// Command-line invocation.
@@ -69,6 +70,14 @@ struct HintRequest {
     client_idx: usize,
     req_id: i64,
     buffer_idx: usize,
+}
+
+/// The visible project search: the buffer holding the results and one hit
+/// per line, so Enter on a line can jump to its file position.
+#[derive(Debug)]
+struct SearchResults {
+    buffer_idx: usize,
+    hits: Vec<crate::search::SearchHit>,
 }
 
 /// The open symbol picker (`:symbols`): a filterable list of the buffer's
@@ -130,6 +139,10 @@ pub(crate) struct Editor {
     /// An inlay hint request awaiting its reply, kept separate from the
     /// interactive one.
     lsp_hint_pending: Option<HintRequest>,
+    /// The in-flight project search's report channel, pumped by the loop.
+    search_rx: Option<std::sync::mpsc::Receiver<crate::search::SearchReport>>,
+    /// The visible search results: the buffer holding them and their hits.
+    search_results: Option<SearchResults>,
     /// The visible completion popup, once its items have arrived.
     pub(crate) completion: Option<Completion>,
     /// The open symbol picker, once `:symbols` has its reply.
@@ -195,6 +208,8 @@ impl Editor {
             lsp: Vec::new(),
             lsp_pending: None,
             lsp_hint_pending: None,
+            search_rx: None,
+            search_results: None,
             completion: None,
             symbol_picker: None,
             root: Some(Node::leaf(Leaf {
@@ -765,6 +780,71 @@ impl Editor {
         true
     }
 
+    /// Collects a finished project search's report. Called from the loop,
+    /// like the LSP and terminal pumps.
+    pub(crate) fn pump_search(&mut self) {
+        let report = self.search_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        let Some(report) = report else {
+            return;
+        };
+        self.search_rx = None;
+        self.show_search_results(report);
+    }
+
+    /// Builds the results buffer for a finished search — one `path:line:col`
+    /// line per hit — and shows it in the active pane, like `:e`. A terminal
+    /// pane keeps its shell and the results open in their own horizontal
+    /// split, quickfix-style.
+    fn show_search_results(&mut self, report: crate::search::SearchReport) {
+        let count = report.hits.len();
+        if count == 0 {
+            self.message_info(format!("grep: no matches for {}", report.pattern));
+            return;
+        }
+        let truncated = report.truncated;
+        let mut text = String::new();
+        for hit in &report.hits {
+            let shown = hit.path.strip_prefix(&report.root).unwrap_or(&hit.path);
+            let col = crate::lsp::utf16_col_to_char(&hit.text, hit.col16);
+            // Writing to a String never fails.
+            #[expect(clippy::let_underscore_must_use, reason = "String writes cannot fail")]
+            let _ = writeln!(
+                text,
+                "{}:{}:{}  {}",
+                shown.display(),
+                hit.line + 1,
+                col + 1,
+                hit.text
+            );
+        }
+        let buffer_idx = {
+            let buffer = Buffer::from_text("grep", &text, None, config::language_for(None));
+            self.buffers.push(buffer);
+            self.buffers.len().saturating_sub(1)
+        };
+        let pane = self.active;
+        let is_terminal = self
+            .root
+            .as_ref()
+            .and_then(|root| root.find(pane))
+            .is_some_and(|leaf| leaf.terminal.is_some());
+        self.search_results = Some(SearchResults {
+            buffer_idx,
+            hits: report.hits,
+        });
+        let suffix = if truncated { " (truncated)" } else { "" };
+        self.message_info(format!("grep: {count} matches{suffix}"));
+        if is_terminal {
+            // A terminal pane keeps its shell; the results open beside it.
+            self.split_active(Split::Rows, Some(buffer_idx));
+        } else if let Some(leaf) = self.root.as_mut().and_then(|root| root.find_mut(pane)) {
+            leaf.buffer = buffer_idx;
+            leaf.top_line = 0;
+            leaf.top_seg = 0;
+            self.ensure_visible();
+        }
+    }
+
     /// Sends a `didChange` for the active buffer after a save so the server
     /// republishes diagnostics.
     fn lsp_did_change_active(&mut self) {
@@ -957,6 +1037,7 @@ impl Editor {
             }
             "term" | "terminal" => self.spawn_terminal(),
             "symbols" | "sym" => self.request_symbols(),
+            "grep" => self.start_grep(tail),
             "set" => self.apply_set(&arguments),
             "cd" => match arguments.first() {
                 Some(path) => match std::env::set_current_dir(path) {
@@ -1772,6 +1853,54 @@ impl Editor {
         });
     }
 
+    /// `:grep <pattern>`: search the project directory (the cwd) for a
+    /// literal substring, smartcase like the in-buffer `/` search. The
+    /// worker reports through a channel the loop pumps; the results land in
+    /// their own buffer.
+    fn start_grep(&mut self, pattern: &str) {
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            self.message_error("usage: :grep <pattern>");
+            return;
+        }
+        let Ok(root) = std::env::current_dir() else {
+            self.message_error("grep: no current directory");
+            return;
+        };
+        // A second search replaces the first; the old worker's send then
+        // fails and its thread ends.
+        self.search_rx = None;
+        self.search_rx = Some(crate::search::spawn(root, pattern.to_owned()));
+        self.message_info(format!("searching for {pattern}..."));
+    }
+
+    /// When the active buffer is the search results, jumps to the hit on the
+    /// cursor's line. Returns true when it consumed the key.
+    pub(crate) fn jump_from_search_results(&mut self) -> bool {
+        let Some(results) = self.search_results.as_ref() else {
+            return false;
+        };
+        let Some(leaf) = self.leaf() else {
+            return false;
+        };
+        if leaf.buffer != results.buffer_idx {
+            return false;
+        }
+        let Some(buffer) = self.buffers.get(results.buffer_idx) else {
+            return false;
+        };
+        let line = buffer.line_of(buffer.cursor);
+        // Clone the hit so the borrow ends before the jump mutates the
+        // editor.
+        let Some(hit) = results.hits.get(line).cloned() else {
+            return false;
+        };
+        let uri = crate::lsp::path_to_uri(&hit.path);
+        let pane = self.active;
+        self.jump_to_location(pane, &uri, hit.line, hit.col16, 1);
+        true
+    }
+
     /// Handles a key while the symbol picker is open. The picker is modal:
     /// keys it does not consume are ignored.
     fn handle_symbol_key(&mut self, key: KeyPress) {
@@ -2314,7 +2443,7 @@ fn search_chars(
     None
 }
 
-fn char_eq(a: char, b: char, sensitive: bool) -> bool {
+pub(crate) fn char_eq(a: char, b: char, sensitive: bool) -> bool {
     if sensitive {
         return a == b;
     }

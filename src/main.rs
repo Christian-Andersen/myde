@@ -12,6 +12,7 @@ mod prompt;
 mod pty;
 mod render;
 mod screen;
+mod search;
 mod term;
 mod view;
 mod vim;

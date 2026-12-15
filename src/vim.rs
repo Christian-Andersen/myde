@@ -529,8 +529,13 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
             ed.count = Some(u32::try_from(count).unwrap_or(u32::MAX));
         }
         Key::Enter => {
-            move_by(ed, Motion::Down, count);
-            move_by(ed, Motion::LineFirst, 1);
+            // In the search results buffer Enter jumps to the hit on the
+            // line (quickfix convention); elsewhere it is the usual vim
+            // down-and-first-non-blank.
+            if !ed.jump_from_search_results() {
+                move_by(ed, Motion::Down, count);
+                move_by(ed, Motion::LineFirst, 1);
+            }
         }
         Key::PageDown => move_by(ed, Motion::PageDown, count),
         Key::PageUp => move_by(ed, Motion::PageUp, count),
