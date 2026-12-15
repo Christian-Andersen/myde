@@ -89,6 +89,22 @@ struct LineTarget {
     col16: usize,
 }
 
+/// A live `:debug` session: the adapter client and where its program's
+/// output lands.
+#[derive(Debug)]
+struct DapSession {
+    /// The spawned adapter.
+    client: crate::dap::DapClient,
+    /// The `[debug]` output buffer.
+    output: usize,
+    /// The pane showing the output buffer, scrolled to the newest line.
+    output_pane: u64,
+    /// The debugged source buffer (arena index).
+    source: usize,
+    /// Its canonical path, as the adapter knows the file.
+    path: PathBuf,
+}
+
 /// The open symbol picker (`:symbols`): a filterable list of the buffer's
 /// document symbols; Enter jumps to the selected one.
 #[derive(Debug)]
@@ -161,6 +177,8 @@ pub(crate) struct Editor {
     search_rx: Option<std::sync::mpsc::Receiver<crate::search::SearchReport>>,
     /// The in-flight task's report channel, pumped by the loop.
     task_rx: Option<std::sync::mpsc::Receiver<crate::task::TaskReport>>,
+    /// The live `:debug` session, once one has been started.
+    dap: Option<DapSession>,
     /// The active list buffer (`:grep` results, `:git`/`:task` lists): the
     /// buffer holding it and one jump target per line.
     list: Option<ListBuffer>,
@@ -231,6 +249,7 @@ impl Editor {
             lsp_hint_pending: None,
             search_rx: None,
             task_rx: None,
+            dap: None,
             list: None,
             completion: None,
             symbol_picker: None,
@@ -941,6 +960,319 @@ impl Editor {
         );
     }
 
+    /// `:debug [file]` / `:debug stop`: runs a compiled-in debug adapter
+    /// for a Python file, streams the program's output into a `[debug]`
+    /// buffer split below the source, and ends the session on `stop` or
+    /// when the program exits.
+    fn run_debug(&mut self, tail: &str) {
+        let argument = tail.trim();
+        if argument == "stop" {
+            self.stop_debug();
+            return;
+        }
+        if self.dap.is_some() {
+            self.message_error("debug: a session is running (:debug stop ends it)");
+            return;
+        }
+        // The file: the argument, else whatever the active pane shows.
+        let resolved = if argument.is_empty() {
+            let Some(path) = self
+                .leaf()
+                .and_then(|leaf| self.buffers.get(leaf.buffer))
+                .and_then(|buffer| buffer.path.clone())
+            else {
+                self.message_error("usage: :debug [file]");
+                return;
+            };
+            path
+        } else {
+            Path::new(argument).to_path_buf()
+        };
+        // A buffer may carry the path exactly as it was given; the adapter
+        // and its debuggee need an absolute one.
+        let path = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+        let language = config::language_for(Some(&path));
+        let Some(spec) = config::debug_adapter_for(&language) else {
+            self.message_error(format!("debug: no adapter for {} files", language.name));
+            return;
+        };
+        // An open buffer for the file, or a fresh one.
+        let buffer_idx = match self.buffers.iter().position(|buffer| {
+            buffer.path.as_ref().is_some_and(|open| {
+                std::fs::canonicalize(open).is_ok_and(|canonical| canonical == path)
+            })
+        }) {
+            Some(idx) => idx,
+            None => match self.open_buffer(&path) {
+                Some(idx) => idx,
+                None => return,
+            },
+        };
+        let client = match crate::dap::DapClient::spawn(spec.program, spec.args, path.parent()) {
+            Ok(client) => client,
+            Err(error) => {
+                self.message_error(format!("debug: {error}"));
+                return;
+            }
+        };
+        // Show the source, then the output buffer below it. Focus lands on
+        // the source pane so navigation works there.
+        if self.leaf().is_some_and(|leaf| leaf.terminal.is_some()) {
+            self.split_active(Split::Rows, Some(buffer_idx));
+        } else if let Some(leaf) = self
+            .root
+            .as_mut()
+            .and_then(|root| root.find_mut(self.active))
+        {
+            leaf.buffer = buffer_idx;
+            leaf.top_line = 0;
+            leaf.top_seg = 0;
+            self.ensure_visible();
+        }
+        let source_pane = self.active;
+        let output_idx = {
+            let buffer = Buffer::from_text("[debug]", "", None, config::language_for(None));
+            self.buffers.push(buffer);
+            self.buffers.len().saturating_sub(1)
+        };
+        self.split_active(Split::Rows, Some(output_idx));
+        let output_pane = self.active;
+        self.active = source_pane;
+        let mut session = DapSession {
+            client,
+            output: output_idx,
+            output_pane,
+            source: buffer_idx,
+            path: path.clone(),
+        };
+        // debugpy starts the debuggee on `launch` but holds it until
+        // `configurationDone`; the `initialized` event (sent after launch)
+        // is the cue to finish the handshake — see pump_dap.
+        session.client.request(
+            "initialize",
+            &serde_json::json!({
+                "adapterID": "python",
+                "columnsStartAt1": true,
+                "linesStartAt1": true,
+            }),
+        );
+        session.client.request(
+            "launch",
+            &serde_json::json!({
+                "program": path,
+                "stopOnEntry": false,
+            }),
+        );
+        self.dap = Some(session);
+        self.message_info(format!("debug: starting {}...", path.display()));
+    }
+
+    /// Processes adapter messages: finishes the handshake when the adapter
+    /// is ready, appends program output to the `[debug]` buffer, and ends
+    /// the session when the program exits. Called from the loop.
+    pub(crate) fn pump_dap(&mut self) {
+        let mut events: Vec<crate::dap::DapIncoming> = Vec::new();
+        if let Some(session) = self.dap.as_mut() {
+            while let Some(event) = session.client.try_recv() {
+                if matches!(event, crate::dap::DapIncoming::Exited) {
+                    session.client.mark_exited();
+                }
+                events.push(event);
+            }
+        }
+        for event in events {
+            self.handle_dap(event);
+        }
+    }
+
+    /// Acts on one adapter message.
+    fn handle_dap(&mut self, event: crate::dap::DapIncoming) {
+        match event {
+            crate::dap::DapIncoming::Response {
+                command,
+                success,
+                message,
+                ..
+            } => {
+                if command == "disconnect" {
+                    // The adapter confirmed: the session is over, and
+                    // dropping the client kills it.
+                    self.dap = None;
+                    self.message_info("debug: session ended");
+                    return;
+                }
+                if !success {
+                    self.message_error(format!(
+                        "debug: {command} failed: {}",
+                        message.unwrap_or_default()
+                    ));
+                }
+            }
+            crate::dap::DapIncoming::Event { event, body } => match event.as_str() {
+                "initialized" => {
+                    // The adapter is up; the debuggee waits for
+                    // configurationDone before running. Breakpoints go
+                    // first so the debuggee starts with them in place.
+                    self.send_breakpoints();
+                    if let Some(session) = self.dap.as_mut() {
+                        session
+                            .client
+                            .request("configurationDone", &serde_json::json!({}));
+                    }
+                }
+                "output" => self.dap_append_output(&body),
+                "stopped" => {
+                    let reason = body
+                        .get("reason")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    self.message_info(format!("debug: stopped ({reason})"));
+                }
+                "exited" => {
+                    let code = body
+                        .get("exitCode")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or_default();
+                    self.dap_append_line(&format!("process exited (code {code})"));
+                    self.stop_debug();
+                }
+                // process/thread/module/debugpySockets and anything else:
+                // not part of the session view.
+                _ => {}
+            },
+            crate::dap::DapIncoming::Exited => {
+                self.message_error("debug: the adapter exited");
+                self.dap = None;
+            }
+        }
+    }
+
+    /// Appends a program `output` event's text to the `[debug]` buffer.
+    /// Adapter telemetry is not program output and is skipped.
+    fn dap_append_output(&mut self, body: &serde_json::Value) {
+        let category = body
+            .get("category")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if category == "telemetry" {
+            return;
+        }
+        if let Some(text) = body.get("output").and_then(serde_json::Value::as_str) {
+            self.dap_append(text);
+        }
+    }
+
+    /// Appends one line to the `[debug]` buffer.
+    fn dap_append_line(&mut self, line: &str) {
+        self.dap_append(&format!("{line}\n"));
+    }
+
+    /// Appends text to the `[debug]` buffer and scrolls its pane to the
+    /// newest output, `tail -f` style: the last pane-full of lines stays
+    /// visible with the newest at the bottom. Program output is not the
+    /// user's edit, so the buffer never becomes dirty.
+    fn dap_append(&mut self, text: &str) {
+        let Some((output, pane)) = self
+            .dap
+            .as_ref()
+            .map(|session| (session.output, session.output_pane))
+        else {
+            return;
+        };
+        if let Some(buffer) = self.buffers.get_mut(output) {
+            let at = buffer.len_chars();
+            buffer.insert(at, text);
+            buffer.dirty = false;
+        }
+        let top = match (self.root.as_ref(), self.buffers.get(output)) {
+            (Some(root), Some(buffer)) => {
+                let Some(rect) = root.rect_of(self.content_rect(), pane) else {
+                    return;
+                };
+                // One row of the rect is the pane's status line.
+                let status = u16::from(rect.height >= 2);
+                let content_height = usize::from(rect.height.saturating_sub(status));
+                let text_width = self.text_width(rect, buffer);
+                let wrap = self.config.options.wrap;
+                // Walk back over a pane-full of visual rows (soft wrap
+                // included) so the newest line lands at the bottom.
+                let mut top = buffer.line_count();
+                let mut rows = 0;
+                while top > 0 && rows < content_height {
+                    top -= 1;
+                    rows += layout::line_rows(buffer, top, text_width, wrap).len();
+                }
+                top
+            }
+            _ => return,
+        };
+        if let Some(leaf) = self.root.as_mut().and_then(|root| root.find_mut(pane)) {
+            leaf.top_line = top;
+            leaf.top_seg = 0;
+        }
+    }
+
+    /// Ends the session: asks the adapter to disconnect (which kills the
+    /// debuggee); the client is dropped when the adapter replies.
+    fn stop_debug(&mut self) {
+        let Some(session) = self.dap.as_mut() else {
+            self.message_error("debug: no session");
+            return;
+        };
+        session.client.request(
+            "disconnect",
+            &serde_json::json!({"terminateDebuggee": true}),
+        );
+    }
+
+    /// F9: toggle a breakpoint on the cursor's line in the active buffer.
+    /// Breakpoints are recorded even without a session (they show in the
+    /// gutter and go out when `:debug` launches); when the buffer is the
+    /// one being debugged, the adapter is updated right away.
+    pub(crate) fn toggle_breakpoint(&mut self) {
+        let Some(idx) = self.leaf().map(|leaf| leaf.buffer) else {
+            return;
+        };
+        let Some(buffer) = self.buffers.get_mut(idx) else {
+            return;
+        };
+        let line = buffer.line_of(buffer.cursor);
+        if !buffer.breakpoints.remove(&line) {
+            buffer.breakpoints.insert(line);
+        }
+        let debugged = self
+            .dap
+            .as_ref()
+            .is_some_and(|session| session.source == idx);
+        if debugged {
+            self.send_breakpoints();
+        }
+    }
+
+    /// Pushes the debugged buffer's breakpoints to the adapter. DAP lines
+    /// are 1-based.
+    fn send_breakpoints(&mut self) {
+        let Some(session) = self.dap.as_mut() else {
+            return;
+        };
+        let Some(buffer) = self.buffers.get(session.source) else {
+            return;
+        };
+        let points: Vec<serde_json::Value> = buffer
+            .breakpoints
+            .iter()
+            .map(|line| serde_json::json!({"line": line.saturating_add(1)}))
+            .collect();
+        let path = session.path.display().to_string();
+        session.client.request(
+            "setBreakpoints",
+            &serde_json::json!({
+                "source": {"path": path, "name": buffer.name},
+                "breakpoints": points,
+            }),
+        );
+    }
+
     /// `:git` and its subcommands: status is the default, `diff [path]`
     /// shows the unified diff of the unstaged changes, `blame <path>` the
     /// per-line attribution of a worktree file.
@@ -1313,6 +1645,7 @@ impl Editor {
             "grep" => self.start_grep(tail),
             "git" => self.run_git(tail),
             "task" => self.run_task(tail),
+            "debug" => self.run_debug(tail),
             "set" => self.apply_set(&arguments),
             "cd" => match arguments.first() {
                 Some(path) => match std::env::set_current_dir(path) {
@@ -2422,15 +2755,18 @@ impl Editor {
     }
 
     pub(crate) fn gutter_width(&self, rect: Rect, buffer: &Buffer) -> u16 {
+        // A breakpoint marker column appears whenever the buffer has any;
+        // it is the only gutter when line numbers are off.
+        let marker = u16::from(!buffer.breakpoints.is_empty());
         if !self.config.options.number {
-            return 0;
+            return marker;
         }
         let digits = buffer.line_count().max(1).to_string().len();
         let digits = u16::try_from(digits).unwrap_or(u16::MAX);
-        if rect.width > digits.saturating_add(4) {
-            digits.saturating_add(1)
+        if rect.width > digits.saturating_add(4).saturating_add(marker) {
+            digits.saturating_add(1).saturating_add(marker)
         } else {
-            0
+            marker
         }
     }
 

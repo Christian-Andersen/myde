@@ -88,6 +88,28 @@ pub(crate) fn server_for(language: &Language) -> Option<ServerSpec> {
     }
 }
 
+/// How to start a debug adapter for a language, compiled in (zero config).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AdapterSpec {
+    /// Executable name, resolved on `PATH`.
+    pub(crate) program: &'static str,
+    /// Command-line arguments.
+    pub(crate) args: &'static [&'static str],
+}
+
+const DEBUGPY: AdapterSpec = AdapterSpec {
+    program: "debugpy-adapter",
+    args: &[],
+};
+
+/// The debug adapter for a language, if one is configured.
+pub(crate) fn debug_adapter_for(language: &Language) -> Option<AdapterSpec> {
+    match language.name {
+        "python" => Some(DEBUGPY),
+        _ => None,
+    }
+}
+
 /// Session-mutable editor options. Defaults are compiled in.
 #[expect(
     clippy::struct_excessive_bools,
@@ -119,6 +141,7 @@ pub(crate) struct Theme {
     pub(crate) fg: Style,
     pub(crate) gutter: Style,
     pub(crate) gutter_active: Style,
+    pub(crate) breakpoint: Style,
     pub(crate) current_line: Style,
     pub(crate) selection: Style,
     pub(crate) status: Style,
@@ -145,6 +168,7 @@ impl Theme {
         fg: Style::new(rgb(0xc9, 0xd1, 0xd9), rgb(0x1b, 0x1e, 0x24)),
         gutter: Style::new(rgb(0x5b, 0x63, 0x6d), rgb(0x1b, 0x1e, 0x24)).dim(),
         gutter_active: Style::new(rgb(0xc9, 0xd1, 0xd9), rgb(0x22, 0x28, 0x30)).bold(),
+        breakpoint: Style::new(rgb(0xf4, 0x70, 0x67), rgb(0x1b, 0x1e, 0x24)).bold(),
         current_line: Style::new(rgb(0xc9, 0xd1, 0xd9), rgb(0x22, 0x28, 0x30)),
         selection: Style::new(rgb(0xf0, 0xf6, 0xfc), rgb(0x2d, 0x4f, 0x7c)),
         status: Style::new(rgb(0x8b, 0x94, 0x9e), rgb(0x16, 0x1b, 0x22)),

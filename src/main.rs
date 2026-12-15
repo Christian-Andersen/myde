@@ -5,6 +5,7 @@ mod backend;
 mod buffer;
 mod command;
 mod config;
+mod dap;
 mod git;
 mod key;
 mod layout;
@@ -18,6 +19,7 @@ mod task;
 mod term;
 mod view;
 mod vim;
+mod wire;
 
 use std::io::{self, Write};
 use std::process::ExitCode;

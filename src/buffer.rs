@@ -2,6 +2,7 @@
 
 use crate::config::{self, Language};
 use ropey::Rope;
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
@@ -42,6 +43,9 @@ pub(crate) struct Buffer {
     pub(crate) diagnostics: Vec<crate::lsp::Diagnostic>,
     /// Inlay hints from the language server, sorted by position.
     pub(crate) inlay_hints: Vec<crate::lsp::InlayHint>,
+    /// Lines carrying a debug breakpoint (zero-based), kept current across
+    /// edits and undo/redo.
+    pub(crate) breakpoints: BTreeSet<usize>,
     /// Bumped by every edit, so callers can tell whether a command changed
     /// anything without diffing the rope.
     generation: u64,
@@ -71,6 +75,7 @@ impl Buffer {
             language,
             diagnostics: Vec::new(),
             inlay_hints: Vec::new(),
+            breakpoints: BTreeSet::new(),
             generation: 0,
         }
     }
@@ -192,6 +197,7 @@ impl Buffer {
             },
             after,
         );
+        self.shift_breakpoints_insert(at, text);
         self.rope.insert(at, text);
         self.dirty = true;
     }
@@ -211,6 +217,7 @@ impl Buffer {
             },
             start,
         );
+        self.shift_breakpoints_delete(start, end);
         self.rope.remove(start..end);
         self.dirty = true;
     }
@@ -229,12 +236,82 @@ impl Buffer {
             after,
         );
         if start != end {
+            self.shift_breakpoints_delete(start, end);
             self.rope.remove(start..end);
         }
         if !text.is_empty() {
+            self.shift_breakpoints_insert(start, text);
             self.rope.insert(start, text);
         }
         self.dirty = true;
+    }
+
+    /// Keeps breakpoints aligned with an insertion: newlines push the lines
+    /// below down by one each. An insertion at a line's very start moves
+    /// that line (and its breakpoints) down too; an insertion within a line
+    /// leaves the breakpoint on the line it survives in.
+    fn shift_breakpoints_insert(&mut self, at: usize, text: &str) {
+        let added = text.chars().filter(|&c| c == '\n').count();
+        if added == 0 || self.breakpoints.is_empty() {
+            return;
+        }
+        let at = at.min(self.len_chars());
+        let line = self.line_of(at);
+        let threshold = if at == self.line_start(line) {
+            line
+        } else {
+            line.saturating_add(1)
+        };
+        let moved: BTreeSet<usize> = self
+            .breakpoints
+            .iter()
+            .map(|&line| {
+                if line >= threshold {
+                    line.saturating_add(added)
+                } else {
+                    line
+                }
+            })
+            .collect();
+        self.breakpoints = moved;
+    }
+
+    /// Keeps breakpoints aligned with a deletion: a line whose whole text
+    /// and terminating newline were deleted loses its breakpoints; every
+    /// other breakpoint moves up by the newlines deleted above it (deleted
+    /// newlines merge lines). An unterminated last line is gone when the
+    /// deletion reaches the end of the buffer.
+    fn shift_breakpoints_delete(&mut self, start: usize, end: usize) {
+        if self.breakpoints.is_empty() || end <= start {
+            return;
+        }
+        let end = end.min(self.len_chars());
+        if end <= start {
+            return;
+        }
+        let total = self.line_count();
+        let mut next = BTreeSet::new();
+        for &line in &self.breakpoints {
+            let line_start = self.line_start(line);
+            let line_end = self.line_end(line);
+            let last = line + 1 == total;
+            let terminated = self.char_at(line_end).is_some_and(|c| c == '\n');
+            let gone =
+                start <= line_start && (end > line_end || (last && !terminated && end >= line_end));
+            if gone {
+                continue;
+            }
+            // Every newline above this line that the deletion removed merges
+            // two lines into one, shifting everything below up by one.
+            let erased = (0..line)
+                .filter(|&d| {
+                    let newline = self.line_end(d);
+                    start <= newline && newline < end
+                })
+                .count();
+            next.insert(line - erased);
+        }
+        self.breakpoints = next;
     }
 
     /// Opens one undo block; edits until [`Self::end_group`] undo together.
@@ -267,9 +344,12 @@ impl Buffer {
         for edit in block.edits.iter().rev() {
             if !edit.inserted.is_empty() {
                 let end = edit.at.saturating_add(edit.inserted.chars().count());
-                self.rope.remove(edit.at..end.min(self.len_chars()));
+                let end = end.min(self.len_chars());
+                self.shift_breakpoints_delete(edit.at, end);
+                self.rope.remove(edit.at..end);
             }
             if !edit.removed.is_empty() {
+                self.shift_breakpoints_insert(edit.at, &edit.removed);
                 self.rope.insert(edit.at, &edit.removed);
             }
         }
@@ -286,9 +366,12 @@ impl Buffer {
         for edit in &block.edits {
             if !edit.removed.is_empty() {
                 let end = edit.at.saturating_add(edit.removed.chars().count());
-                self.rope.remove(edit.at..end.min(self.len_chars()));
+                let end = end.min(self.len_chars());
+                self.shift_breakpoints_delete(edit.at, end);
+                self.rope.remove(edit.at..end);
             }
             if !edit.inserted.is_empty() {
+                self.shift_breakpoints_insert(edit.at, &edit.inserted);
                 self.rope.insert(edit.at, &edit.inserted);
             }
         }
@@ -480,5 +563,81 @@ mod tests {
         let mut buffer = Buffer::from_text("x", "\tx", None, config::language_for(None));
         buffer.tabstop = 4;
         assert_eq!(buffer.column_at(1), 4);
+    }
+
+    #[test]
+    fn breakpoints_shift_with_inserted_lines() {
+        let mut buffer =
+            Buffer::from_text("b", "aaa\nbbb\nccc\n", None, config::language_for(None));
+        buffer.breakpoints.insert(2);
+        // Insert a line at the very top: everything moves down.
+        buffer.insert(0, "new\n");
+        assert_eq!(buffer.line_text(3), "ccc");
+        assert!(buffer.breakpoints.contains(&3));
+        // Insert within a line: breakpoints on that line stay.
+        buffer.insert(0, "x");
+        assert!(buffer.breakpoints.contains(&3));
+    }
+
+    #[test]
+    fn breakpoints_die_with_deleted_lines_and_shift_others() {
+        let mut buffer = Buffer::from_text(
+            "b",
+            "aaa\nbbb\nccc\nddd\n",
+            None,
+            config::language_for(None),
+        );
+        buffer.breakpoints.insert(1);
+        buffer.breakpoints.insert(3);
+        // Delete the "bbb" line (text + newline): its breakpoints die and
+        // "ddd" moves up.
+        buffer.delete(4, 8);
+        assert_eq!(buffer.line_text(1), "ccc");
+        assert_eq!(buffer.line_text(2), "ddd");
+        assert!(!buffer.breakpoints.contains(&1));
+        assert!(buffer.breakpoints.contains(&2));
+    }
+
+    #[test]
+    fn breakpoints_on_an_unterminated_last_line_die_when_deleted() {
+        let mut buffer = Buffer::from_text("b", "aaa\nbbb", None, config::language_for(None));
+        buffer.breakpoints.insert(1);
+        buffer.delete(4, 7);
+        assert_eq!(buffer.line_count(), 1);
+        assert!(buffer.breakpoints.is_empty());
+    }
+
+    #[test]
+    fn partial_line_deletes_keep_breakpoints() {
+        let mut buffer = Buffer::from_text("b", "hello world\n", None, config::language_for(None));
+        buffer.breakpoints.insert(0);
+        buffer.delete(0, 5);
+        assert_eq!(buffer.line_text(0), " world");
+        assert!(buffer.breakpoints.contains(&0));
+    }
+
+    #[test]
+    fn breakpoints_follow_replace() {
+        let mut buffer =
+            Buffer::from_text("b", "aaa\nbbb\nccc\n", None, config::language_for(None));
+        buffer.breakpoints.insert(2);
+        buffer.replace(4, 8, "BBB\nXX\n");
+        assert_eq!(buffer.line_count(), 4);
+        assert_eq!(buffer.line_text(3), "ccc");
+        assert!(buffer.breakpoints.contains(&3));
+    }
+
+    #[test]
+    fn breakpoints_survive_undo_and_redo() {
+        let mut buffer = Buffer::from_text("b", "aaa\nbbb\n", None, config::language_for(None));
+        buffer.breakpoints.insert(1);
+        buffer.insert(0, "top\n");
+        assert!(buffer.breakpoints.contains(&2));
+        buffer.undo();
+        assert!(buffer.breakpoints.contains(&1));
+        assert_eq!(buffer.line_text(1), "bbb");
+        buffer.redo();
+        assert!(buffer.breakpoints.contains(&2));
+        assert_eq!(buffer.line_text(2), "bbb");
     }
 }

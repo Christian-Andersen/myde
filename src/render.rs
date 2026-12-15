@@ -323,6 +323,7 @@ fn render_pane(ed: &Editor, id: u64, rect: Rect, screen: &mut Screen) -> Option<
     let status_height = u16::from(rect.height >= 2);
     let content_height = rect.height.saturating_sub(status_height);
     let gutter = ed.gutter_width(rect, buffer);
+    let marker_col = u16::from(!buffer.breakpoints.is_empty());
     let text_x = rect.x.saturating_add(gutter);
     let text_width = ed.text_width(rect, buffer);
     let cursor_line = buffer.line_of(buffer.cursor);
@@ -349,13 +350,18 @@ fn render_pane(ed: &Editor, id: u64, rect: Rect, screen: &mut Screen) -> Option<
             screen.fill(Rect::new(rect.x, y, rect.width, 1), theme.current_line);
         }
         if gutter > 0 && row.seg == 0 {
-            let label = format!("{:>width$}", row.line + 1, width = digits);
-            let style = if active && row.line == cursor_line {
-                theme.gutter_active
-            } else {
-                theme.gutter
-            };
-            screen.draw_str(rect.x, y, text_x, &label, style);
+            if marker_col > 0 {
+                screen.draw_str(rect.x, y, rect.x.saturating_add(1), "●", theme.breakpoint);
+            }
+            if ed.config.options.number {
+                let label = format!("{:>width$}", row.line + 1, width = digits);
+                let style = if active && row.line == cursor_line {
+                    theme.gutter_active
+                } else {
+                    theme.gutter
+                };
+                screen.draw_str(rect.x.saturating_add(marker_col), y, text_x, &label, style);
+            }
         }
         let diags: Vec<&crate::lsp::Diagnostic> = buffer
             .diagnostics

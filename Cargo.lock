@@ -1419,6 +1419,7 @@ dependencies = [
  "ignore",
  "portable-pty",
  "ropey",
+ "rustix",
  "serde_json",
  "unicode-segmentation",
  "unicode-width",

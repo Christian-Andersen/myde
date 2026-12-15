@@ -632,6 +632,9 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
         }
         Key::Char(']') => ed.pending = Some(Pending::Bracket(true)),
         Key::Char('[') => ed.pending = Some(Pending::Bracket(false)),
+        // Breakpoints are an editor-level convention (F9 in most IDEs),
+        // not a vim motion.
+        Key::F(9) => ed.toggle_breakpoint(),
         Key::Char(_) | Key::Tab | Key::Backspace | Key::Insert | Key::F(_) | Key::Null => {}
     }
 }
