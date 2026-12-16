@@ -284,12 +284,11 @@ fn render_pane(ed: &Editor, id: u64, rect: Rect, screen: &mut Screen) -> Option<
         // mode is what tells you TERMINAL vs NORMAL-scrollback at a glance).
         if status_height > 0 {
             let y = rect.y.saturating_add(content_height);
-            let exited = ed
-                .ptys
-                .get(term_idx)
-                .is_some_and(crate::pty::PtyChild::is_exited);
+            let pty = ed.ptys.get(term_idx);
+            let exited = pty.is_some_and(crate::pty::PtyChild::is_exited);
             let status = if exited {
-                "[exited]".to_owned()
+                pty.and_then(crate::pty::PtyChild::exit_status)
+                    .map_or_else(|| "[exited]".to_owned(), |code| format!("[exited {code}]"))
             } else {
                 terminal
                     .title()

@@ -9,31 +9,38 @@ use std::io::{self, BufRead, Write};
 use std::sync::mpsc::Receiver;
 
 /// Reads one `Content-Length`-framed JSON message. `Ok(None)` on clean EOF.
+///
+/// Stray output before the first header block (a server printing a banner to
+/// stdout, say) is skipped rather than treated as end-of-stream: only a
+/// header block with a parseable `Content-Length` starts a message.
 pub(crate) fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Value>> {
-    let mut content_length: Option<usize> = None;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            return Ok(None);
+        let mut content_length: Option<usize> = None;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(None);
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((key, value)) = trimmed.split_once(':')
+                && key.eq_ignore_ascii_case("content-length")
+            {
+                content_length = value.trim().parse().ok();
+            }
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((key, value)) = trimmed.split_once(':')
-            && key.eq_ignore_ascii_case("content-length")
-        {
-            content_length = value.trim().parse().ok();
-        }
+        let Some(length) = content_length else {
+            // Not a header block: stray output. Skip it and keep scanning.
+            continue;
+        };
+        let mut body = vec![0_u8; length];
+        reader.read_exact(&mut body)?;
+        let value: Value = serde_json::from_slice(&body)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        return Ok(Some(value));
     }
-    let Some(length) = content_length else {
-        return Ok(None);
-    };
-    let mut body = vec![0_u8; length];
-    reader.read_exact(&mut body)?;
-    let value: Value = serde_json::from_slice(&body)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    Ok(Some(value))
 }
 
 /// Serializes a message and prefixes the `Content-Length` header.
@@ -92,6 +99,22 @@ mod tests {
         let body = r#"{"jsonrpc":"2.0","method":"note"}"#;
         let raw = format!(
             "Content-Length: {}\r\nContent-Type: application/vscode-jsonrpc\r\n\r\n{body}",
+            body.len()
+        );
+        let bytes = raw.into_bytes();
+        let mut reader = BufReader::new(bytes.as_slice());
+        let parsed = read_message(&mut reader).ok().flatten();
+        assert_eq!(
+            parsed,
+            Some(serde_json::json!({"jsonrpc": "2.0", "method": "note"}))
+        );
+    }
+
+    #[test]
+    fn read_message_skips_stray_output_before_the_first_message() {
+        let body = r#"{"jsonrpc":"2.0","method":"note"}"#;
+        let raw = format!(
+            "stray banner line\r\nWarning: also stray\r\n\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         let bytes = raw.into_bytes();

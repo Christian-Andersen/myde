@@ -58,6 +58,9 @@ pub(crate) fn language_for(path: Option<&Path>) -> Language {
 /// How to start an LSP server for a language, compiled in (zero config).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ServerSpec {
+    /// Stable identity of the server, used to find and merge it. It matches
+    /// the `source` the server stamps its diagnostics with.
+    pub(crate) name: &'static str,
     /// Executable name, resolved on `PATH`.
     pub(crate) command: &'static str,
     /// Command-line arguments.
@@ -67,6 +70,7 @@ pub(crate) struct ServerSpec {
 }
 
 const RUST_ANALYZER: ServerSpec = ServerSpec {
+    name: "rust-analyzer",
     command: "rust-analyzer",
     args: &[],
     // Match `just check`: surface clippy lints, not just rustc diagnostics.
@@ -74,17 +78,29 @@ const RUST_ANALYZER: ServerSpec = ServerSpec {
 };
 
 const RUFF: ServerSpec = ServerSpec {
+    name: "ruff",
     command: "ruff",
     args: &["server"],
     initialization_options: r#"{"lint": {"lineLength": 120}}"#,
 };
 
-/// The LSP server for a language, if one is configured.
-pub(crate) fn server_for(language: &Language) -> Option<ServerSpec> {
+const TY: ServerSpec = ServerSpec {
+    name: "ty",
+    command: "ty",
+    args: &["server"],
+    initialization_options: "{}",
+};
+
+const RUST_SERVERS: &[ServerSpec] = &[RUST_ANALYZER];
+const PYTHON_SERVERS: &[ServerSpec] = &[RUFF, TY];
+
+/// The LSP servers for a language, in priority order (the first one holding
+/// a document answers completion, definition, and symbol requests).
+pub(crate) fn servers_for(language: &Language) -> &'static [ServerSpec] {
     match language.name {
-        "rust" => Some(RUST_ANALYZER),
-        "python" => Some(RUFF),
-        _ => None,
+        "rust" => RUST_SERVERS,
+        "python" => PYTHON_SERVERS,
+        _ => &[],
     }
 }
 
@@ -226,5 +242,18 @@ mod tests {
         let nix = PathBuf::from("/tmp/x.nix");
         assert_eq!(language_for(Some(&nix)).tabstop, 2);
         assert_eq!(language_for(None).name, "text");
+    }
+
+    #[test]
+    fn servers_for_lists_the_compiled_in_servers() {
+        let rust = language_for(Some(&PathBuf::from("/tmp/x.rs")));
+        let names: Vec<&str> = servers_for(&rust).iter().map(|spec| spec.name).collect();
+        assert_eq!(names, ["rust-analyzer"]);
+        // Python gets two servers: ruff (lint, first/priority) and ty (types).
+        let python = language_for(Some(&PathBuf::from("/tmp/x.py")));
+        let names: Vec<&str> = servers_for(&python).iter().map(|spec| spec.name).collect();
+        assert_eq!(names, ["ruff", "ty"]);
+        let plain = language_for(None);
+        assert!(servers_for(&plain).is_empty());
     }
 }

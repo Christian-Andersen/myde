@@ -665,6 +665,9 @@ pub(crate) struct LspClient {
     pub(crate) transport: LspServer,
     /// The language this server handles.
     pub(crate) language: &'static str,
+    /// The compiled-in server's name; matches the `source` its diagnostics
+    /// carry, and identifies it among several servers for one language.
+    pub(crate) server_name: &'static str,
     /// Whether the `initialized` notification has been sent.
     notified: bool,
     /// uri -> buffer index for documents opened here.
@@ -685,6 +688,7 @@ impl LspClient {
         let mut client = Self {
             transport,
             language,
+            server_name: spec.name,
             notified: false,
             documents: BTreeMap::new(),
             versions: BTreeMap::new(),

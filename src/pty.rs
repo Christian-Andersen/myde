@@ -42,6 +42,8 @@ pub(crate) struct PtyChild {
     cols: u16,
     /// Set once the child has been observed to exit.
     exited: bool,
+    /// The child's exit code, once observed via [`PtyChild::try_wait`].
+    exit_code: Option<i32>,
 }
 
 impl fmt::Debug for PtyChild {
@@ -88,7 +90,9 @@ impl PtyChild {
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => {
-                        // EOF or error: child exited.
+                        // EOF or error: child exited. The reader owns no
+                        // child handle, so the code here is a placeholder;
+                        // the main thread's `try_wait` records the real one.
                         drop(event_tx.send(TermEvent::Exited(-1)));
                         break;
                     }
@@ -126,6 +130,7 @@ impl PtyChild {
             rows,
             cols,
             exited: false,
+            exit_code: None,
         })
     }
 
@@ -136,12 +141,28 @@ impl PtyChild {
     }
 
     /// Tries to wait for the child to exit, returning the exit code if done.
+    ///
+    /// The exit code is remembered (see [`PtyChild::exit_status`]) so the
+    /// status line can report it after the reader thread is gone.
     pub(crate) fn try_wait(&mut self) -> Option<i32> {
         match self.child.try_wait() {
-            Ok(Some(status)) => Some(i32::try_from(status.exit_code()).unwrap_or(-1)),
+            Ok(Some(status)) => {
+                let code = i32::try_from(status.exit_code()).unwrap_or(-1);
+                self.exit_code = Some(code);
+                Some(code)
+            }
             Ok(None) => None,
-            Err(_) => Some(-1),
+            Err(_) => {
+                // Already reaped or unwaitable; keep the first code seen.
+                self.exit_code.get_or_insert(-1);
+                Some(-1)
+            }
         }
+    }
+
+    /// The child's exit code, once observed via [`PtyChild::try_wait`].
+    pub(crate) const fn exit_status(&self) -> Option<i32> {
+        self.exit_code
     }
 
     /// Kills the child process.
@@ -210,5 +231,27 @@ mod tests {
 
         let text = String::from_utf8_lossy(&output);
         assert!(text.contains("hello"));
+    }
+
+    #[test]
+    fn exit_code_is_reported_by_try_wait() {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("exit 7");
+        let Ok(mut pty) = PtyChild::spawn(cmd, 24, 80) else {
+            return; // Skip test if pty spawn fails
+        };
+
+        let mut code = None;
+        for _ in 0..100 {
+            thread::sleep(Duration::from_millis(20));
+            while pty.try_recv().is_some() {}
+            if let Some(observed) = pty.try_wait() {
+                code = Some(observed);
+                break;
+            }
+        }
+        assert_eq!(code, Some(7));
+        assert_eq!(pty.exit_status(), Some(7));
     }
 }

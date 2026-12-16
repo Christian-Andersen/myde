@@ -94,10 +94,13 @@ impl Buffer {
         })?;
         let language = config::language_for(Some(path));
         let text = normalize(&raw);
+        // Store an absolute path: language servers echo absolute `file://`
+        // URIs, and diagnostics must match the buffer's path to land.
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         Ok(Self::from_text(
-            &display_name(path),
+            &display_name(&absolute),
             &text,
-            Some(path),
+            Some(&absolute),
             language,
         ))
     }
@@ -515,6 +518,16 @@ fn display_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_normalizes_the_path_to_absolute() {
+        // The file need not exist: a NotFound read is an empty buffer, and
+        // the path is still recorded. Language servers echo absolute URIs,
+        // so a relative path would never match their diagnostics.
+        let buffer = Buffer::open(Path::new("nonexistent-myde-test.txt")).ok();
+        let path = buffer.and_then(|buffer| buffer.path);
+        assert!(path.is_some_and(|path| path.is_absolute()));
+    }
 
     #[test]
     fn edits_undo_and_redo_as_blocks() {

@@ -115,10 +115,8 @@ pub(crate) struct Terminal {
     parser: Parser,
     /// The main screen, top row first.
     rows: Vec<Row>,
-    /// The alternate screen, valid while `alt_active`.
+    /// The alternate screen, used while `Flags::ALT_ACTIVE` is set.
     alt: Vec<Row>,
-    #[expect(dead_code, reason = "reserved for future alt-screen support")]
-    alt_active: bool,
     /// Rows that scrolled off the main screen, oldest first.
     history: VecDeque<Row>,
     width: u16,
@@ -154,7 +152,6 @@ impl Terminal {
             parser: Parser::new(),
             rows: blank_grid(width, height, Color::Default),
             alt: Vec::new(),
-            alt_active: false,
             history: VecDeque::new(),
             width,
             height,

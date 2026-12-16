@@ -112,6 +112,8 @@ impl Recording {
 pub(crate) enum Pending {
     /// `"` waits for a register name.
     Register,
+    /// `q` waits for the register to record the macro into.
+    Record,
     /// `g` waits for its second key.
     G,
     /// `Ctrl-W` waits for its second key.
@@ -183,9 +185,12 @@ enum MotionKind {
 enum Motion {
     Left,
     Right,
-    WordForward,
-    WordBack,
-    WordEnd,
+    /// `w`, or `W` when `big` (a WORD: any non-whitespace run).
+    WordForward(bool),
+    /// `b`, or `B` when `big`.
+    WordBack(bool),
+    /// `e`, or `E` when `big`.
+    WordEnd(bool),
     LineStart,
     LineFirst,
     LineEnd,
@@ -340,6 +345,20 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
             ed.register = Some(c);
         }
         ed.pending = None;
+        return;
+    }
+    if ed.pending == Some(Pending::Record) {
+        // `q` waits for the register letter, like vim: `qq` records into q,
+        // `qa` into a. Anything else cancels, as vim does.
+        ed.pending = None;
+        ed.count = None;
+        if let Key::Char(c) = key.key
+            && c.is_ascii_alphabetic()
+        {
+            ed.macro_recording = Some(c);
+            ed.macro_keys = Vec::new();
+            ed.message_info(format!("recording @{c}"));
+        }
         return;
     }
     if let Some(Pending::Mark(pending)) = ed.pending {
@@ -508,9 +527,12 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
         Key::Char('j') | Key::Down => move_by(ed, Motion::Down, count),
         Key::Char('k') | Key::Up => move_by(ed, Motion::Up, count),
         Key::Char('l') | Key::Right => move_by(ed, Motion::Right, count),
-        Key::Char('w') => move_by(ed, Motion::WordForward, count),
-        Key::Char('b') => move_by(ed, Motion::WordBack, count),
-        Key::Char('e') => move_by(ed, Motion::WordEnd, count),
+        Key::Char('w') => move_by(ed, Motion::WordForward(false), count),
+        Key::Char('W') => move_by(ed, Motion::WordForward(true), count),
+        Key::Char('b') => move_by(ed, Motion::WordBack(false), count),
+        Key::Char('B') => move_by(ed, Motion::WordBack(true), count),
+        Key::Char('e') => move_by(ed, Motion::WordEnd(false), count),
+        Key::Char('E') => move_by(ed, Motion::WordEnd(true), count),
         Key::Char('0') | Key::Home => move_by(ed, Motion::LineStart, 1),
         Key::Char('^') => move_by(ed, Motion::LineFirst, 1),
         Key::Char('$') | Key::End => {
@@ -607,12 +629,7 @@ fn handle_normal(ed: &mut Editor, key: KeyPress) {
         Key::Char('v') => enter_visual(ed, Mode::VisualChar),
         Key::Char('V') => enter_visual(ed, Mode::VisualLine),
         Key::Char('"') => ed.pending = Some(Pending::Register),
-        Key::Char('q') => {
-            let name = ed.register.take().unwrap_or('q');
-            ed.macro_recording = Some(name);
-            ed.macro_keys = Vec::new();
-            ed.message_info(format!("recording @{name}"));
-        }
+        Key::Char('q') => ed.pending = Some(Pending::Record),
         Key::Char('@') => {
             ed.pending = Some(Pending::Macro);
             ed.count = (count > 1).then(|| u32::try_from(count).unwrap_or(u32::MAX));
@@ -758,6 +775,43 @@ fn handle_visual(ed: &mut Editor, key: KeyPress) {
     if accumulate_count(ed, key) {
         return;
     }
+    // `i`/`a` start a text object that re-selects the current selection,
+    // like vim: `vi(` selects the inner parentheses, `vaW` the whole WORD.
+    if matches!(key.key, Key::Char('i' | 'a')) && !key.mods.contains(Mods::CTRL) {
+        ed.textobj_inner = Some(key.key == Key::Char('i'));
+        return;
+    }
+    if let Some(inner) = ed.textobj_inner {
+        ed.textobj_inner = None;
+        let range = match key.key {
+            Key::Char(object) => text_object(ed, inner, object),
+            Key::Enter
+            | Key::Esc
+            | Key::Tab
+            | Key::Backspace
+            | Key::Delete
+            | Key::Insert
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Up
+            | Key::Down
+            | Key::Left
+            | Key::Right
+            | Key::F(_)
+            | Key::Null => None,
+        };
+        if let Some((start, end)) = range {
+            // The anchor stays at the range start; the cursor lands on its
+            // last character, so selection() covers [start, end).
+            ed.visual_anchor = Some(start);
+            if let Some(buffer) = ed.buffer_mut() {
+                buffer.cursor = end.saturating_sub(1);
+            }
+        }
+        return;
+    }
     let had_count = ed.count.is_some();
     let count = take_count(ed);
     match key.key {
@@ -766,9 +820,12 @@ fn handle_visual(ed: &mut Editor, key: KeyPress) {
         Key::Char('j') | Key::Down => move_by(ed, Motion::Down, count),
         Key::Char('k') | Key::Up => move_by(ed, Motion::Up, count),
         Key::Char('l') | Key::Right => move_by(ed, Motion::Right, count),
-        Key::Char('w') => move_by(ed, Motion::WordForward, count),
-        Key::Char('b') => move_by(ed, Motion::WordBack, count),
-        Key::Char('e') => move_by(ed, Motion::WordEnd, count),
+        Key::Char('w') => move_by(ed, Motion::WordForward(false), count),
+        Key::Char('W') => move_by(ed, Motion::WordForward(true), count),
+        Key::Char('b') => move_by(ed, Motion::WordBack(false), count),
+        Key::Char('B') => move_by(ed, Motion::WordBack(true), count),
+        Key::Char('e') => move_by(ed, Motion::WordEnd(false), count),
+        Key::Char('E') => move_by(ed, Motion::WordEnd(true), count),
         Key::Char('0') => move_by(ed, Motion::LineStart, 1),
         Key::Char('$') => move_by(ed, Motion::LineEnd, 1),
         Key::Char('G') => {
@@ -939,9 +996,12 @@ const fn motion_for_key(key: KeyPress) -> Option<Motion> {
         Key::Char('j') | Key::Down => Some(Motion::Down),
         Key::Char('k') | Key::Up => Some(Motion::Up),
         Key::Char('l') | Key::Right => Some(Motion::Right),
-        Key::Char('w') => Some(Motion::WordForward),
-        Key::Char('b') => Some(Motion::WordBack),
-        Key::Char('e') => Some(Motion::WordEnd),
+        Key::Char('w') => Some(Motion::WordForward(false)),
+        Key::Char('W') => Some(Motion::WordForward(true)),
+        Key::Char('b') => Some(Motion::WordBack(false)),
+        Key::Char('B') => Some(Motion::WordBack(true)),
+        Key::Char('e') => Some(Motion::WordEnd(false)),
+        Key::Char('E') => Some(Motion::WordEnd(true)),
         Key::Char('0') | Key::Home => Some(Motion::LineStart),
         Key::Char('^') => Some(Motion::LineFirst),
         Key::Char('$') | Key::End => Some(Motion::LineEnd),
@@ -1174,30 +1234,48 @@ fn move_insert(ed: &mut Editor, motion: Motion) {
             }
         }
         Motion::Up | Motion::Down => {
-            let (line, column) = {
+            // Keep the remembered (desired) column across vertical moves,
+            // like vim: moving through shorter lines must not drift.
+            let (line, desired) = {
                 let Some(buffer) = ed.buffer() else {
                     return;
                 };
-                (
-                    buffer.line_of(buffer.cursor),
-                    buffer.column_at(buffer.cursor),
-                )
+                let desired = ed
+                    .leaf()
+                    .and_then(|leaf| leaf.desired)
+                    .unwrap_or_else(|| buffer.column_at(buffer.cursor));
+                (buffer.line_of(buffer.cursor), desired)
             };
-            let target = if motion == Motion::Down {
-                line.saturating_add(count)
-            } else {
-                line.saturating_sub(count)
+            let target_line = {
+                let Some(buffer) = ed.buffer() else {
+                    return;
+                };
+                let last = buffer.line_count().saturating_sub(1);
+                let target = if motion == Motion::Down {
+                    line.saturating_add(count)
+                } else {
+                    line.saturating_sub(count)
+                };
+                target.min(last)
+            };
+            let index = {
+                let Some(buffer) = ed.buffer() else {
+                    return;
+                };
+                char_at_column(buffer, target_line, desired)
             };
             if let Some(buffer) = ed.buffer_mut() {
-                let target = target.min(buffer.line_count().saturating_sub(1));
-                buffer.cursor = char_at_column(buffer, target, column);
+                buffer.cursor = index;
+            }
+            if let Some(leaf) = ed.leaf_mut() {
+                leaf.desired = Some(desired);
             }
         }
         Motion::Left
         | Motion::Right
-        | Motion::WordForward
-        | Motion::WordBack
-        | Motion::WordEnd
+        | Motion::WordForward(_)
+        | Motion::WordBack(_)
+        | Motion::WordEnd(_)
         | Motion::LineFirst
         | Motion::Goto(_)
         | Motion::PageDown
@@ -1216,9 +1294,9 @@ fn move_by(ed: &mut Editor, motion: Motion, count: usize) {
         }
         Motion::Left
         | Motion::Right
-        | Motion::WordForward
-        | Motion::WordBack
-        | Motion::WordEnd
+        | Motion::WordForward(_)
+        | Motion::WordBack(_)
+        | Motion::WordEnd(_)
         | Motion::LineStart
         | Motion::LineFirst
         | Motion::LineEnd
@@ -1328,9 +1406,9 @@ fn motion_target(buffer: &Buffer, motion: Motion, count: usize) -> (usize, Motio
     let target = match motion {
         Motion::Left => cursor.saturating_sub(count).max(start),
         Motion::Right => cursor.saturating_add(count).min(end),
-        Motion::WordForward => word_forward(buffer, cursor, count, false),
-        Motion::WordBack => word_back(buffer, cursor, count, false),
-        Motion::WordEnd => word_end(buffer, cursor, count, false),
+        Motion::WordForward(big) => word_forward(buffer, cursor, count, big),
+        Motion::WordBack(big) => word_back(buffer, cursor, count, big),
+        Motion::WordEnd(big) => word_end(buffer, cursor, count, big),
         Motion::LineStart => start,
         Motion::LineFirst => first_non_blank(buffer, line),
         Motion::LineEnd => end,
@@ -1362,7 +1440,7 @@ fn motion_target(buffer: &Buffer, motion: Motion, count: usize) -> (usize, Motio
             return (buffer.line_start(target.min(last)), MotionKind::Linewise);
         }
     };
-    let kind = if motion == Motion::WordEnd {
+    let kind = if matches!(motion, Motion::WordEnd(_)) {
         MotionKind::Inclusive
     } else {
         MotionKind::Exclusive
@@ -1510,7 +1588,8 @@ fn text_object(ed: &Editor, inner: bool, object: char) -> Option<(usize, usize)>
     let buffer = ed.buffer()?;
     let cursor = buffer.cursor;
     match object {
-        'w' => word_object(buffer, cursor, inner),
+        'w' => word_object(buffer, cursor, inner, false),
+        'W' => word_object(buffer, cursor, inner, true),
         '"' => quoted_object(buffer, cursor, '"', inner),
         '\'' => quoted_object(buffer, cursor, '\'', inner),
         '`' => quoted_object(buffer, cursor, '`', inner),
@@ -1522,17 +1601,17 @@ fn text_object(ed: &Editor, inner: bool, object: char) -> Option<(usize, usize)>
     }
 }
 
-fn word_object(buffer: &Buffer, cursor: usize, inner: bool) -> Option<(usize, usize)> {
+fn word_object(buffer: &Buffer, cursor: usize, inner: bool, big: bool) -> Option<(usize, usize)> {
     let line = buffer.line_of(cursor);
     let line_start = buffer.line_start(line);
     let line_end = buffer.line_end(line);
-    let class = class_at(buffer, cursor, false);
+    let class = class_at(buffer, cursor, big);
     let mut start = cursor.min(line_end.saturating_sub(1));
     let mut end = cursor.min(line_end.saturating_sub(1));
-    while start > line_start && class_at(buffer, start.saturating_sub(1), false) == class {
+    while start > line_start && class_at(buffer, start.saturating_sub(1), big) == class {
         start -= 1;
     }
-    while end + 1 < line_end && class_at(buffer, end + 1, false) == class {
+    while end + 1 < line_end && class_at(buffer, end + 1, big) == class {
         end += 1;
     }
     if end < line_end {
@@ -1540,13 +1619,13 @@ fn word_object(buffer: &Buffer, cursor: usize, inner: bool) -> Option<(usize, us
     }
     if !inner {
         let mut trailing = end;
-        while trailing < line_end && class_at(buffer, trailing, false) == Class::Space {
+        while trailing < line_end && class_at(buffer, trailing, big) == Class::Space {
             trailing += 1;
         }
         if trailing > end {
             end = trailing;
         } else {
-            while start > line_start && class_at(buffer, start - 1, false) == Class::Space {
+            while start > line_start && class_at(buffer, start - 1, big) == Class::Space {
                 start -= 1;
             }
         }
@@ -1604,7 +1683,9 @@ fn bracket_object(
             stack.push(index);
         } else if c == close
             && let Some(open_index) = stack.pop()
-            && open_index < cursor
+            // The cursor may sit on the opening delimiter itself (vim's
+            // `ci(` works from there), so `<=`, not `<`.
+            && open_index <= cursor
             && cursor <= index
         {
             if inner {

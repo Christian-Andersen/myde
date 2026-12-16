@@ -408,7 +408,7 @@ impl Editor {
             return false;
         };
         // Only bare keys navigate; Ctrl/Alt combinations belong to vim.
-        if key.mods.contains(Mods::CTRL.with(Mods::ALT)) {
+        if key.mods.contains(Mods::CTRL) || key.mods.contains(Mods::ALT) {
             return false;
         }
         let page = self.page_lines();
@@ -430,7 +430,8 @@ impl Editor {
             }
             return true;
         }
-        if key.key == Key::Char('G') && key.mods.contains(Mods::SHIFT) {
+        if key.key == Key::Char('G') {
+            // Shift is implicit in the char (key.rs strips Mods::SHIFT).
             if let Some(term) = self.terminals.get_mut(term_idx) {
                 term.scroll_to_bottom();
             }
@@ -497,12 +498,16 @@ impl Editor {
                         }
                     }
                     crate::pty::TermEvent::Exited(_code) => {
+                        // The reader's EOF says the output is done; try_wait
+                        // here records the child's real exit code.
+                        let _ = pty.try_wait();
                         pty.mark_exited();
                     }
                 }
             }
             // Secondary exit check: the reader's EOF event is authoritative,
             // but polling catches a child that outlives the reader thread.
+            // `try_wait` records the real exit code as a side effect.
             if !pty.is_exited() && pty.try_wait().is_some() {
                 pty.mark_exited();
             }
@@ -517,44 +522,42 @@ impl Editor {
         }
     }
 
-    /// Ensures the language server for `buffer_idx` is running and the buffer
-    /// is opened on it. Called when a file is opened.
+    /// Ensures every configured server for `buffer_idx`'s language is running
+    /// and the buffer is opened on it. Called when a file is opened.
     pub(crate) fn ensure_lsp_open(&mut self, buffer_idx: usize) {
-        let Some(language) = self.buffers.get(buffer_idx).map(|b| b.language.name) else {
+        let Some(buffer) = self.buffers.get(buffer_idx) else {
             return;
         };
-        let Some(spec) = self
-            .buffers
-            .get(buffer_idx)
-            .and_then(|b| config::server_for(&b.language))
-        else {
-            return;
-        };
-        let Some(path) = self.buffers.get(buffer_idx).and_then(|b| b.path.clone()) else {
+        // Both values are `'static`, so the borrow of `self` ends here.
+        let language = buffer.language.name;
+        let specs = config::servers_for(&buffer.language);
+        let Some(path) = buffer.path.clone() else {
             return;
         };
         let uri = crate::lsp::path_to_uri(&path);
-        let already_open = self
-            .lsp
-            .iter()
-            .any(|client| client.documents.values().any(|b| *b == buffer_idx));
 
-        // Find or spawn the server for this language.
-        let server_idx = if let Some(idx) = self.lsp.iter().position(|c| c.language == language) {
-            idx
-        } else {
-            let Some(idx) = self.spawn_lsp(&spec, language, &path) else {
-                return;
-            };
-            idx
-        };
-
-        if !already_open {
-            let Some(text) = self.buffers.get(buffer_idx).map(Buffer::text) else {
-                return;
-            };
-            if let Some(client) = self.lsp.get_mut(server_idx) {
-                client.did_open(uri, &text, buffer_idx);
+        // Find or spawn one server per compiled-in spec for the language.
+        for spec in specs {
+            let server_idx =
+                if let Some(idx) = self.lsp.iter().position(|c| c.server_name == spec.name) {
+                    idx
+                } else {
+                    let Some(idx) = self.spawn_lsp(spec, language, &path) else {
+                        continue;
+                    };
+                    idx
+                };
+            let already_open = self
+                .lsp
+                .get(server_idx)
+                .is_some_and(|client| client.documents.values().any(|b| *b == buffer_idx));
+            if !already_open {
+                let Some(text) = self.buffers.get(buffer_idx).map(Buffer::text) else {
+                    continue;
+                };
+                if let Some(client) = self.lsp.get_mut(server_idx) {
+                    client.did_open(uri.clone(), &text, buffer_idx);
+                }
             }
         }
     }
@@ -603,12 +606,14 @@ impl Editor {
             for event in events {
                 match event {
                     crate::lsp::Incoming::Notification { method, params } => {
-                        if method == "textDocument/publishDiagnostics"
-                            && let Some(buffer_idx) = self.apply_diagnostics(&params)
-                        {
-                            // The publish doubles as the readiness signal:
-                            // fetch (or refresh) the buffer's inlay hints.
-                            self.request_inlay_hints(idx, buffer_idx);
+                        if method == "textDocument/publishDiagnostics" {
+                            let server_name =
+                                self.lsp.get(idx).map_or("", |client| client.server_name);
+                            if let Some(buffer_idx) = self.apply_diagnostics(server_name, &params) {
+                                // The publish doubles as the readiness signal:
+                                // fetch (or refresh) the buffer's inlay hints.
+                                self.request_inlay_hints(idx, buffer_idx);
+                            }
                         } else if (method == "window/logMessage" || method == "window/showMessage")
                             && let Some(message) = params.get("message").and_then(|m| m.as_str())
                         {
@@ -734,7 +739,11 @@ impl Editor {
     /// Stores diagnostics from a `publishDiagnostics` notification on the
     /// buffer whose path matches the notification's uri. Returns that
     /// buffer's index when it was stored.
-    fn apply_diagnostics(&mut self, params: &serde_json::Value) -> Option<usize> {
+    fn apply_diagnostics(
+        &mut self,
+        server_name: &str,
+        params: &serde_json::Value,
+    ) -> Option<usize> {
         let uri = params.get("uri").and_then(|u| u.as_str())?;
         let uri_path = crate::lsp::uri_to_path(uri);
         let buffer_idx = self
@@ -750,7 +759,12 @@ impl Editor {
         // Position order, so `]d`/`[d` and end-of-line messages are stable.
         diagnostics.sort_by_key(|d| (d.line, d.col));
         if let Some(buffer) = self.buffers.get_mut(buffer_idx) {
-            buffer.diagnostics = diagnostics;
+            // Several servers may publish for one buffer: replace only this
+            // server's slice (matched by its diagnostic `source`) and keep
+            // the others, then re-sort the merged set.
+            buffer.diagnostics.retain(|d| d.source != server_name);
+            buffer.diagnostics.extend(diagnostics);
+            buffer.diagnostics.sort_by_key(|d| (d.line, d.col));
         }
         Some(buffer_idx)
     }
@@ -834,6 +848,11 @@ impl Editor {
         };
         self.search_rx = None;
         self.show_search_results(&report);
+    }
+
+    /// `:help`: the ex vocabulary and global keys in a list buffer.
+    fn show_help(&mut self) {
+        self.show_list("help", EX_HELP, Vec::new(), "help".to_owned());
     }
 
     /// Builds the results buffer for a finished search — one `path:line:col`
@@ -993,8 +1012,10 @@ impl Editor {
             Path::new(argument).to_path_buf()
         };
         // A buffer may carry the path exactly as it was given; the adapter
-        // and its debuggee need an absolute one.
-        let path = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+        // and its debuggee need an absolute one. Absolute first (works for
+        // files that do not exist yet), then canonical for symlink identity.
+        let absolute = std::path::absolute(&resolved).unwrap_or_else(|_| resolved.clone());
+        let path = std::fs::canonicalize(&absolute).unwrap_or(absolute);
         let language = config::language_for(Some(&path));
         let Some(spec) = config::debug_adapter_for(&language) else {
             self.message_error(format!("debug: no adapter for {} files", language.name));
@@ -1798,6 +1819,7 @@ impl Editor {
                 self.split_active(Split::Cols, buffer);
             }
             "term" | "terminal" => self.spawn_terminal(),
+            "help" | "h" => self.show_help(),
             "symbols" | "sym" => self.request_symbols(),
             "grep" => self.start_grep(tail),
             "git" => self.run_git(tail),
@@ -1966,7 +1988,7 @@ impl Editor {
     /// `:[range]g[/pattern]/command`, with `:g!` inverting the match.
     fn global(&mut self, first: usize, last: usize, tail: &str, invert: bool) {
         let Some((pattern, command)) = parse_global(tail) else {
-            self.message_error("usage: :[range]g/pattern/[d|s/pat/rep/[flags]]");
+            self.message_error("usage: :[range]g/pattern/[d|p|s/pat/rep/[flags]]");
             return;
         };
         let hits: Vec<usize> = {
@@ -3269,8 +3291,45 @@ usage: myde [options] [file ...]
   +N            open at line N (a bare + means the last line)
   -h, --help    print this help
   -V, --version print the version
+  --            stop option parsing; everything after is a file
 
 myde is a terminal editor. :q quits, :w writes, M-x or : runs commands.
+";
+
+/// The in-editor `:help` text: the ex vocabulary and the global keys.
+const EX_HELP: &str = "\
+myde help — : runs ex commands, M-x opens the command palette.
+
+Ex commands
+  :w [file]            write the buffer (to file, when given)
+  :q  :q!  :wq  :x     quit / force quit / write and quit / quit when clean
+  :cq                  quit with exit code 1
+  :N                   go to line N
+  :e <file>            edit a file
+  :sp  :vsp            split the pane horizontally / vertically
+  :term                open a terminal pane
+  :s/pat/rep/[g|i]     substitute within a range (literal, smartcase)
+  :g/pat/cmd           global: cmd is d (delete), p (print), or s/pat/rep
+  :d  :y               delete / yank the range
+  :mark <name>         set a mark at the cursor
+  :grep <pattern>      project-wide search; Enter jumps to a hit
+  :git [diff|blame]    git status, or a unified diff / blame of a path
+  :task <name>         run cargo / ruff / ty and list its diagnostics
+  :debug [file]        debug a Python file; :cont :over :in :out :vars
+  :debug stop          end the debug session
+  :symbols             list the document symbols; Enter jumps
+  :cd <path>           change the working directory
+  :set <opt>           number wrap expandtab autoindent tabstop=N
+
+Keys
+  M-x         command palette
+  C-s         save
+  C-w         window commands (s v c w and arrows)
+  ]d  [d      next / previous diagnostic
+  F9          toggle a breakpoint (Normal mode)
+  i           insert (or re-enter a terminal pane)
+  C-\\         leave Terminal mode for Normal mode
+  q{letter}   record a macro; @{letter} plays it
 ";
 
 pub(crate) fn version() -> String {
@@ -3651,29 +3710,101 @@ mod tests {
     #[test]
     fn macro_records_and_replays() {
         let mut editor = editor_with("abcd\n");
-        type_keys(&mut editor, "qxq@q@q@@");
+        // `qq` starts recording into q (vim waits for the register letter).
+        type_keys(&mut editor, "qqxq@q@q@@");
         assert_eq!(text_of(&editor), "\n");
     }
 
     #[test]
     fn macro_with_count_plays_repeatedly() {
         let mut editor = editor_with("abcd\n");
-        type_keys(&mut editor, "qxq3@q");
+        type_keys(&mut editor, "qqxq3@q");
         assert_eq!(text_of(&editor), "\n");
     }
 
     #[test]
     fn macro_survives_insert_mode() {
         let mut editor = editor_with("ab\n");
+        // Record `A!` into q across the insert-mode excursion, then replay:
+        // recording appended one `!`, the replay a second.
         type_keys(&mut editor, "qqA!\x1bq@q");
-        assert_eq!(text_of(&editor), "ab!\n");
+        assert_eq!(text_of(&editor), "ab!!\n");
     }
 
     #[test]
     fn macro_uses_a_named_register() {
         let mut editor = editor_with("abcd\n");
-        type_keys(&mut editor, "\"aqxq@a");
+        // `qa` records into register a; no `"` prefix needed, like vim.
+        type_keys(&mut editor, "qaxq@a");
         assert_eq!(text_of(&editor), "cd\n");
+    }
+
+    #[test]
+    fn q_waits_for_a_register_letter() {
+        // `q` alone does not record: the next key names the register, and
+        // anything non-alphabetic cancels, as in vim.
+        let mut editor = editor_with("abcd\n");
+        type_keys(&mut editor, "q\x1bx");
+        assert_eq!(text_of(&editor), "bcd\n");
+        assert!(editor.macro_recording.is_none());
+    }
+
+    #[test]
+    fn help_lists_the_ex_vocabulary() {
+        let mut editor = editor_with("hello\n");
+        ex(&mut editor, "help");
+        let text = editor
+            .list
+            .as_ref()
+            .and_then(|list| editor.buffers.get(list.buffer_idx))
+            .map_or_default(|buffer| buffer.slice_text(0, buffer.len_chars()));
+        assert!(text.contains("Ex commands"));
+        assert!(text.contains(":grep"));
+        assert!(text.contains("C-w"));
+    }
+
+    #[test]
+    fn lowercase_and_uppercase_word_motions_differ() {
+        // `w` treats punctuation as its own word; `W` skips any run of
+        // non-whitespace.
+        let mut editor = editor_with("a.b cd\n");
+        type_keys(&mut editor, "dw");
+        assert_eq!(text_of(&editor), ".b cd\n");
+        let mut editor = editor_with("a.b cd\n");
+        type_keys(&mut editor, "dW");
+        assert_eq!(text_of(&editor), "cd\n");
+    }
+
+    #[test]
+    fn word_uppercase_text_object() {
+        let mut editor = editor_with("a.b cd\n");
+        type_keys(&mut editor, "daW");
+        assert_eq!(text_of(&editor), "cd\n");
+        let mut editor = editor_with("a.b cd\n");
+        type_keys(&mut editor, "diw");
+        assert_eq!(text_of(&editor), ".b cd\n");
+    }
+
+    #[test]
+    fn visual_text_objects_reselect() {
+        let mut editor = editor_with("(hello world)\n");
+        if let Some(buffer) = editor.buffer_mut() {
+            buffer.cursor = 1; // on `h`
+        }
+        type_keys(&mut editor, "vi(");
+        let selection = editor.selection();
+        assert_eq!(selection.map(|s| (s.start, s.end)), Some((1, 12)));
+        // Deleting the inner selection leaves the delimiters.
+        type_keys(&mut editor, "d");
+        assert_eq!(text_of(&editor), "()\n");
+
+        let mut editor = editor_with("(hello world)\n");
+        if let Some(buffer) = editor.buffer_mut() {
+            buffer.cursor = 1;
+        }
+        type_keys(&mut editor, "va(");
+        let selection = editor.selection();
+        assert_eq!(selection.map(|s| (s.start, s.end)), Some((0, 13)));
     }
 
     #[test]
@@ -3760,5 +3891,198 @@ mod tests {
         // The scratch buffer has no file name, so the save fails and the
         // editor stays open, like vim's :x on an unnamed buffer.
         assert_eq!(editor.quit, None);
+    }
+
+    /// An editor whose active leaf is a terminal pane with a live model but
+    /// no pty (scrollback navigation never touches the pty).
+    fn terminal_editor(rows: u16, cols: u16) -> Editor {
+        let mut editor = Editor::new(&Args::default());
+        let term_idx = editor.terminals.len();
+        editor
+            .terminals
+            .push(crate::term::Terminal::new(cols, rows));
+        if let Some(root) = editor.root.as_mut()
+            && let Some(leaf) = root.find_mut(editor.active)
+        {
+            leaf.terminal = Some(term_idx);
+        }
+        editor.mode = Mode::Normal;
+        editor
+    }
+
+    fn viewport_lines(editor: &Editor, height: usize) -> Vec<String> {
+        let Some(term) = editor.terminals.first() else {
+            return Vec::new();
+        };
+        term.viewport(height)
+            .iter()
+            .map(|row| {
+                let mut line = String::new();
+                for cell in *row {
+                    if let crate::screen::Grapheme::Text(text) = &cell.grapheme {
+                        line.push_str(text);
+                    }
+                }
+                String::from(line.trim_end())
+            })
+            .collect()
+    }
+
+    fn term_at_bottom(editor: &Editor) -> bool {
+        editor
+            .terminals
+            .first()
+            .is_some_and(crate::term::Terminal::at_bottom)
+    }
+
+    #[test]
+    fn terminal_g_returns_to_the_live_bottom() {
+        let mut editor = terminal_editor(3, 10);
+        if let Some(term) = editor.terminals.first_mut() {
+            term.feed(b"one\ntwo\nthree\nfour");
+            term.scroll_up(10);
+        }
+        assert!(!term_at_bottom(&editor));
+        press(&mut editor, KeyPress::new(Key::Char('G'), Mods::NONE));
+        assert!(term_at_bottom(&editor));
+        assert_eq!(
+            viewport_lines(&editor, 3),
+            ["two", "three", "four"].map(String::from)
+        );
+    }
+
+    #[test]
+    fn terminal_g_jumps_to_the_oldest_line() {
+        let mut editor = terminal_editor(3, 10);
+        if let Some(term) = editor.terminals.first_mut() {
+            term.feed(b"one\ntwo\nthree\nfour");
+        }
+        press(&mut editor, KeyPress::new(Key::Char('g'), Mods::NONE));
+        assert_eq!(
+            viewport_lines(&editor, 3),
+            ["one", "two", "three"].map(String::from)
+        );
+    }
+
+    #[test]
+    fn terminal_ctrl_mods_do_not_navigate_the_scrollback() {
+        let mut editor = terminal_editor(3, 10);
+        if let Some(term) = editor.terminals.first_mut() {
+            term.feed(b"one\ntwo\nthree\nfour");
+            term.scroll_up(10);
+        }
+        // Ctrl+G and Alt+G belong to vim, not to scrollback navigation.
+        press(&mut editor, KeyPress::new(Key::Char('g'), Mods::CTRL));
+        assert!(!term_at_bottom(&editor));
+        press(&mut editor, KeyPress::new(Key::Char('G'), Mods::ALT));
+        assert!(!term_at_bottom(&editor));
+    }
+
+    #[test]
+    fn terminal_i_re_enters_terminal_mode() {
+        let mut editor = terminal_editor(3, 10);
+        press(&mut editor, KeyPress::new(Key::Char('i'), Mods::NONE));
+        assert_eq!(editor.mode, Mode::Terminal);
+    }
+
+    #[test]
+    fn change_inner_paren_from_inside() {
+        let mut editor = editor_with("foo(bar) baz\n");
+        if let Some(buffer) = editor.buffer_mut() {
+            buffer.cursor = 4; // on `a`
+        }
+        type_keys(&mut editor, "ci(X\x1b");
+        assert_eq!(text_of(&editor), "foo(X) baz\n");
+    }
+
+    #[test]
+    fn change_inner_paren_with_the_cursor_on_the_open_delimiter() {
+        let mut editor = editor_with("foo(bar) baz\n");
+        if let Some(buffer) = editor.buffer_mut() {
+            buffer.cursor = 3; // on `(`
+        }
+        type_keys(&mut editor, "ci(X\x1b");
+        assert_eq!(text_of(&editor), "foo(X) baz\n");
+    }
+
+    #[test]
+    fn insert_mode_vertical_moves_keep_the_desired_column() {
+        let mut editor = editor_with("abcdef\nxy\nabcdef\n");
+        if let Some(buffer) = editor.buffer_mut() {
+            buffer.cursor = 4; // line 1, column 4
+        }
+        press(&mut editor, KeyPress::new(Key::Char('i'), Mods::NONE));
+        press(&mut editor, KeyPress::new(Key::Down, Mods::NONE));
+        press(&mut editor, KeyPress::new(Key::Down, Mods::NONE));
+        let (line, column) = editor.buffer().map_or((0, 0), |buffer| {
+            (
+                buffer.line_of(buffer.cursor),
+                buffer.column_at(buffer.cursor),
+            )
+        });
+        // The short middle line must not drag the column back: vim keeps the
+        // remembered column across vertical moves in insert mode.
+        assert_eq!((line, column), (2, 4));
+    }
+
+    #[test]
+    fn diagnostics_from_several_servers_merge_per_source() {
+        let dir = std::env::temp_dir().join(format!("myde-merge-{}", std::process::id()));
+        // The directory may not exist yet; the cleanup error is fine.
+        drop(std::fs::remove_dir_all(&dir));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let file = dir.join("x.py");
+        assert!(std::fs::write(&file, "x = 1\n").is_ok());
+
+        let mut editor = Editor::new(&Args {
+            files: vec![file.clone()],
+            line: None,
+        });
+        let uri = crate::lsp::path_to_uri(&file);
+        let publish = |source: &str, message: &str| {
+            serde_json::json!({
+                "uri": uri,
+                "diagnostics": [{
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 0, "character": 1},
+                    },
+                    "severity": 2,
+                    "source": source,
+                    "code": "X001",
+                    "message": message,
+                }],
+            })
+        };
+        let sources = |editor: &Editor| -> Vec<String> {
+            editor.buffers.first().map_or_else(Vec::new, |buffer| {
+                buffer
+                    .diagnostics
+                    .iter()
+                    .map(|d| d.source.clone())
+                    .collect()
+            })
+        };
+
+        // Two servers publishing for one buffer: both sets survive.
+        assert!(
+            editor
+                .apply_diagnostics("ruff", &publish("ruff", "ruff says hi"))
+                .is_some()
+        );
+        assert!(
+            editor
+                .apply_diagnostics("ty", &publish("ty", "ty says hi"))
+                .is_some()
+        );
+        assert_eq!(sources(&editor), ["ruff", "ty"]);
+
+        // A server re-publishing with no diagnostics clears only its own
+        // slice; the other server's diagnostics stay.
+        let empty = serde_json::json!({"uri": uri, "diagnostics": []});
+        assert!(editor.apply_diagnostics("ty", &empty).is_some());
+        assert_eq!(sources(&editor), ["ruff"]);
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 }
